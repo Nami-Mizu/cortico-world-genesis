@@ -64,6 +64,22 @@ export const RESOURCE_LABELS: Record<ResourceId, string> = {
   deuterium: '氘氚燃料',
 };
 
+/** 不在 `ResourceId` 里、但会进背包或容器的东西（补给、内仓键）。 */
+export const EXTRA_RESOURCE_LABELS: Record<string, string> = {
+  charcoal: '活性炭',
+  water: '原水',
+  water_drink: '饮用水',
+  oxygen: '氧气',
+  o2_bottle: '氧气瓶',
+  cylinder: '钢瓶',
+};
+
+/** 资源 id 的中文名：作物资源查 `RESOURCE_LABELS`，补给与中间品查 `EXTRA_RESOURCE_LABELS`，都没有就回 id。 */
+export function resourceLabel(id: string): string {
+  const known = RESOURCE_LABELS[id as ResourceId];
+  return known ?? EXTRA_RESOURCE_LABELS[id] ?? id;
+}
+
 export interface Genes {
   /** 最适温度（℃）。 */
   tempOptC: number;
@@ -303,7 +319,7 @@ export interface PlantRecord {
   biomassKg: number;
   /** 0…100。归零即死。 */
   health: number;
-  /** 只是缺肥（养分因子 = 0）：不长，但不会应激、不会掉血。 */
+  /** 养分见底：只会长得慢（×NUTRIENT_GROWTH_FLOOR），不会应激、不会掉血。 */
   starved?: boolean;
   /** 当前是否在耐受区间外（工具里报「它在应激」）。 */
   stress: boolean;
@@ -520,6 +536,11 @@ function round2(value: number): number {
   return Math.round(value * 100) / 100;
 }
 
+/** 藻群用四位小数：每小时只长几克时，两位小数会把增量四舍五入掉，永远停在接种量（3.8.2）。 */
+function round4(value: number): number {
+  return Math.round(value * 10_000) / 10_000;
+}
+
 /**
  * 种子袋在界面上的名字：「速生草（5–35℃）」。
  * 温度是物种的耐受区间——种下去应激，多半就是当前温度和它对不上。
@@ -585,7 +606,31 @@ export function newPlant(
   };
 }
 
-/** 温度与水分对生长的综合系数（0…1）。不在耐受区间内直接 0。 */
+/**
+ * 水分倍率（4.2.0 起）。
+ *
+ * 以前是 `(湿度 − 需水) / 0.5`：刚过需水线时倍率只有零点几，要湿度高出半个刻度才吃满——
+ * 玩家把站点挪到湿地、又加了水泵与温室，详情卡上的「水分 ×0.46」还是很难看，
+ * 明明已经「够水了」，作物却只按一半速度长。
+ *
+ * 现在分三段：
+ * - 没过需水线：0（跟以前一样，长不了）；
+ * - 过线 0.05 以内：0 → 0.9 快速抬起来（「刚够水」就该接近满速）；
+ * - 过线 0.05–0.15：0.9 → 1 慢慢补满（再湿一点也没有多少油水可榨）。
+ */
+export const WATER_EASY_RISE = 0.05;
+export const WATER_FULL_RISE = 0.15;
+
+export function waterFactorOf(plant: PlantRecord, climate: ClimateSample): number {
+  const excess = climate.wetness - plant.genes.waterNeed;
+  if (excess <= 0) return 0;
+  if (excess >= WATER_FULL_RISE) return 1;
+  if (excess >= WATER_EASY_RISE) {
+    return 0.9 + 0.1 * ((excess - WATER_EASY_RISE) / (WATER_FULL_RISE - WATER_EASY_RISE));
+  }
+  return 0.9 * (excess / WATER_EASY_RISE);
+}
+
 /**
  * 只看温度/水分/人工气候这一层（0…1）。**不含养分**——养分不足只拖慢生长、减少收成，
  * 不会让植株应激或掉血（见 advancePlant）。
@@ -596,17 +641,37 @@ export function environmentFactor(plant: PlantRecord, climate: ClimateSample): n
   if (climate.tempC < spec.tempMinC || climate.tempC > spec.tempMaxC) return 0;
   const span = climate.tempC >= t ? Math.max(1e-6, spec.tempMaxC - t) : Math.max(1e-6, t - spec.tempMinC);
   const tempFactor = clamp(1 - Math.abs(climate.tempC - t) / span, 0, 1);
-  const waterFactor = clamp((climate.wetness - plant.genes.waterNeed) / 0.5, 0, 1);
+  const waterFactor = waterFactorOf(plant, climate);
   if (waterFactor <= 0) return 0;
   const artificial = artificialClimateFactor(climate, plant.genes.climateTolerance ?? 0);
   return clamp(tempFactor * waterFactor * artificial, 0, 1);
 }
 
+/**
+ * 养分见底时还能保留的生长系数（3.8.2）。
+ * 以前养分直接乘进生长因子：任何一维为 0（比如海洋格、冰盖格），因子就是 0，作物永远不长——
+ * 前期落到贫瘠星球就等于死档。现在养分只管「长多快、收多少」，再穷也能慢慢地长。
+ */
+export const NUTRIENT_GROWTH_FLOOR = 0.3;
+
+/** 观察用：这一株是不是被养分卡住了（只影响速度与收成，不影响应激）。 */
+export function nutrientLimited(plant: PlantRecord, climate: ClimateSample): boolean {
+  return nutrientFactor(plant, climate) < 0.15;
+}
+
+/**
+ * 亚适应激（还在耐受区间内，但温度×水分 < 0.35）时健康最低掉到这里（3.8.3）。
+ * 掉到这条线就停住、不会枯死；真出耐受区间才继续往 0 掉。
+ */
+export const SUBCOMFORT_HEALTH_FLOOR = 25;
+
 export function growthFactor(plant: PlantRecord, climate: ClimateSample): number {
   const env = environmentFactor(plant, climate);
   if (env <= 0) return 0;
   const feed = nutrientFactor(plant, climate);
-  return clamp(env * feed * (0.6 + 0.4 * climate.fertility), 0, 1);
+  // 缺肥只减速：下限 NUTRIENT_GROWTH_FLOOR，见上面的注释。
+  const nutrient = NUTRIENT_GROWTH_FLOOR + (1 - NUTRIENT_GROWTH_FLOOR) * feed;
+  return clamp(env * nutrient * (0.6 + 0.4 * climate.fertility), 0, 1);
 }
 
 export const ARTIFICIAL_DEADBAND_C = 15;
@@ -658,15 +723,17 @@ export function advancePlant(plant: PlantRecord, climate: ClimateSample, hours: 
     );
     health -= (2 + 5 * Math.min(2, severity)) * hours;
   } else if (env < 0.35) {
-    health -= 1.2 * hours;
+    // 亚适：还在耐受区间内，只是温度/水分离舒适很远。掉到 SUBCOMFORT_HEALTH_FLOOR 就停住，
+    // 不会把苗熬死——玩家看到「应激」应该知道要挪地方，而不是眼睁睁看它掉到 0（3.8.3）。
+    if (health > SUBCOMFORT_HEALTH_FLOOR) health = Math.max(SUBCOMFORT_HEALTH_FLOOR, health - 1.2 * hours);
   } else {
     health += 2 * hours;
   }
   health = clamp(health, 0, 100);
   next.health = Math.round(health * 10) / 10;
-  // 应激只看温度/水分：缺肥只会让它长得慢、收得少，不会把苗拖死。
+  // 应激只看温度/水分：缺肥只会让它长得慢、收得少，不会把苗拖死，也不会让它进应激。
   next.stress = outside || env < 0.35;
-  next.starved = !outside && env >= 0.35 && factor <= 0;
+  next.starved = !outside && env >= 0.35 && nutrientLimited(plant, climate);
 
   if (next.health <= 0) {
     next.stage = 'withering';
@@ -687,7 +754,7 @@ export function advancePlant(plant: PlantRecord, climate: ClimateSample, hours: 
     for (let s = 0; s < steps; s += 1) {
       bio += rate * factor * bio * (1 - bio / Math.max(1e-6, cap)) * dt;
     }
-    next.biomassKg = round2(clamp(bio, COLONY_INOCULUM_KG, cap));
+    next.biomassKg = round4(clamp(bio, COLONY_INOCULUM_KG, cap));
     next.progress = next.biomassKg / Math.max(1e-6, cap);
   } else {
     const delta = (hours / spec.cycleHomeHours) * plant.genes.growthRate * factor;
@@ -704,7 +771,7 @@ export function advancePlant(plant: PlantRecord, climate: ClimateSample, hours: 
     events.push({ type: 'stressed', text: `一株${spec.name}在应激——环境已经超出它的舒适范围。` });
   }
   if (next.starved && !plant.starved) {
-    events.push({ type: 'stressed', text: `一株${spec.name}缺肥停长——它不会死，但这一茬的收成会打折。` });
+    events.push({ type: 'stressed', text: `一株${spec.name}养分见底——它不会死、不会应激，只是长得慢（约 ×${NUTRIENT_GROWTH_FLOOR}），这一茬的收成也会打折。` });
   }
   return { plant: next, events };
 }
@@ -733,7 +800,8 @@ export function harvestPlant(plant: PlantRecord, fertility: number, feed = 1): H
       plant: next,
       biomassKg: taken,
       resource: spec.resource,
-      resourceKg: round2(taken * 0.05),
+      // 主产物就是收下来的那批干重，生物质是等量的副产物（见 game.ts 的 deliverOrder）。
+      resourceKg: round2(taken),
       text: `收了一茬${spec.name}：${taken} kg 干重。`,
     };
   }
@@ -747,7 +815,9 @@ export function harvestPlant(plant: PlantRecord, fertility: number, feed = 1): H
     plant: null,
     biomassKg: kg,
     resource: spec.resource,
-    resourceKg: round2(kg * 0.05),
+    // 一株的收成就是 kg 主产物（3.8.1 之前这里乘了 0.05，导致纤维只有几十克，
+    // 而详情卡与订单按整株算——两边对不上。生物质仍是等量副产物。
+    resourceKg: round2(kg),
     text: `收了${kg} kg${spec.name}。`,
   };
 }

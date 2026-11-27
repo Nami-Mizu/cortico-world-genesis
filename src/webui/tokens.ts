@@ -142,6 +142,12 @@ export const TOKENS = `
 .gx-msg.gx-ok { border-left-color: var(--gx-accent); color: var(--gx-ink); }
 .gx-msg.gx-bad { border-left-color: var(--gx-bad); color: var(--gx-bad); }
 
+/* 事件吐司：右下角滑进来，6 秒后自己走。 */
+.gx-toasts { position: fixed; right: 16px; bottom: 16px; display: flex; flex-direction: column; gap: 8px; z-index: 60; pointer-events: none; }
+.gx-toast { max-width: 320px; padding: 8px 12px; border-radius: 6px; background: rgba(9, 14, 12, 0.94); border-left: 3px solid var(--gx-accent); box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45); font-size: 12px; line-height: 1.45; color: var(--gx-ink); animation: gx-toast-in 0.18s ease-out; }
+.gx-toast.gx-bad { border-left-color: var(--gx-bad); color: var(--gx-bad); }
+@keyframes gx-toast-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+
 /* 窄屏：卡片叠成一列，顶栏允许换行，数字不挤在一起。 */
 @media (max-width: 760px) {
   .gx-body { grid-template-columns: 1fr; }

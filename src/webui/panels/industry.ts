@@ -3,6 +3,7 @@
  */
 import type { WebUiPanel } from 'cortico/web/shared/client-panel.ts';
 import type { GenesisPanelState } from '../../panel-types.ts';
+import { GRID_TAP_BUTTONS } from '../grid-tap.ts';
 import { text } from '../i18n.ts';
 import { createShell, emptyText } from '../shell.ts';
 import { errorText } from '../ui-kit.ts';
@@ -56,6 +57,7 @@ const KINDS: Array<[string, string]> = [
   ['compute_array', '计算阵列（科技）'],
   ['heavy_water', '重水提取器（科技）'],
   ['enrichment', '富集塔（科技）'],
+  ['cloud_cluster', '云超算（科技）'],
   ['', '安装件（不进施工队列，装完立即可用）'],
   ['sail', '太阳能帆'],
   ['monitor', '环境监测器'],
@@ -86,8 +88,9 @@ const panel: WebUiPanel = {
     const buildCard = ctx.ui.h('div', 'gx-card');
     const listCard = ctx.ui.h('div', 'gx-card');
     const travelCard = ctx.ui.h('div', 'gx-card');
+    const rentCard = ctx.ui.h('div', 'gx-card');
     const wonderCard = ctx.ui.h('div', 'gx-card');
-    shell.body.append(empty, msg, powerCard, buildCard, listCard, travelCard, wonderCard);
+    shell.body.append(empty, msg, powerCard, buildCard, listCard, travelCard, rentCard, wonderCard);
 
     const showMsg = (value: string, bad = false): void => {
       msg.textContent = value;
@@ -137,21 +140,21 @@ const panel: WebUiPanel = {
           ctx.ui.h('div', 'gx-row', `电网 ${num(power.grid.storedKj)} / ${num(power.grid.capacityKj)} kJ · ${power.grid.hasTower ? (power.grid.reachable ? '在电塔旁（可搬电）' : '电塔在别处') : '没有电塔'}`),
         );
         // 电网搬电：一次 10,000 kJ，要站在电塔旁边（服务端会校验）。
+        // 两个按钮的标签与 action 都从 GRID_TAP_BUTTONS 来——别在这里手写配对，
+        // 3.6.3 就是把「存进电网」接到了 grid_in（电进电池）上，按钮反了。
         const kjInput = ctx.ui.input({ type: 'number', value: '10000' }) as HTMLInputElement;
         kjInput.min = '100';
         kjInput.style.width = '90px';
-        const gridIn = ctx.ui.button('存进电网', {
-          size: 'sm',
-          onClick: () => void act('storeDo', [{ action: 'grid_in', kj: Number(kjInput.value) || 10000 }]),
-        });
-        const gridOut = ctx.ui.button('从电网取', {
-          size: 'sm',
-          onClick: () => void act('storeDo', [{ action: 'grid_out', kj: Number(kjInput.value) || 10000 }]),
-        });
-        gridIn.disabled = !power.grid.hasTower || !power.grid.reachable;
-        gridOut.disabled = gridIn.disabled;
+        const gridButtons = GRID_TAP_BUTTONS.map(({ label, action }) =>
+          ctx.ui.button(label, {
+            size: 'sm',
+            onClick: () => void act('storeDo', [{ action, kj: Number(kjInput.value) || 10000 }]),
+          }),
+        );
+        const cannotTap = !power.grid.hasTower || !power.grid.reachable;
+        for (const button of gridButtons) button.disabled = cannotTap;
         const gridRow = ctx.ui.h('div', 'gx-row');
-        gridRow.append(kjInput, gridIn, gridOut);
+        gridRow.append(kjInput, ...gridButtons);
         powerCard.append(ctx.ui.h('div', 'gx-row', '电网搬电（一次最多 10,000 kJ）'), gridRow);
       }
     };
@@ -207,6 +210,31 @@ const panel: WebUiPanel = {
       travelCard.append(list, ctx.ui.h('div', 'gx-faint', '要先把【机动核心】修好、并且看得见（观星）或者手里有星图。'));
     };
 
+    const renderRent = (): void => {
+      const charter = state?.power?.charter;
+      if (!charter || charter.charter !== 'tech') {
+        rentCard.hidden = true;
+        return;
+      }
+      rentCard.hidden = false;
+      rentCard.replaceChildren(head('算力出租'));
+      const clouds = charter.clouds ?? 0;
+      const rate = charter.rentRate ?? 0;
+      rentCard.append(
+        ctx.ui.h('div', 'gx-row', `云超算 ${clouds} 座 · ${rate > 0 ? `${rate} 信用点/点算力` : '还没有星际信道（望远镜要 lv2）'}`),
+      );
+      rentCard.append(
+        ctx.ui.h(
+          'div',
+          'gx-faint',
+          `今日已租 ${num(charter.rentedToday ?? 0, 1)} 点 · 今日收款 ${num(charter.rentCreditsToday ?? 0)} 信用点 · 累计 ${num(charter.rentCreditsTotal ?? 0)}`,
+        ),
+      );
+      rentCard.append(
+        ctx.ui.h('div', 'gx-faint', '每座每小时最多 4 点，要 4 名在册员工看着；算力先供富集塔，再出租，剩下的才给 S2 机关。'),
+      );
+    };
+
     const renderWonders = (): void => {
       wonderCard.replaceChildren(head('奇观'));
       const charter = state?.power?.charter;
@@ -230,15 +258,16 @@ const panel: WebUiPanel = {
       shell.update(state);
       if (!state || state.locked) {
         empty.textContent = emptyText(state);
-        for (const card of [powerCard, buildCard, listCard, travelCard, wonderCard]) card.hidden = true;
+        for (const card of [powerCard, buildCard, listCard, travelCard, rentCard, wonderCard]) card.hidden = true;
         return;
       }
       empty.textContent = '';
-      for (const card of [powerCard, buildCard, listCard, travelCard, wonderCard]) card.hidden = false;
+      for (const card of [powerCard, buildCard, listCard, travelCard, rentCard, wonderCard]) card.hidden = false;
       renderPower();
       renderBuild();
       renderList();
       renderTravel();
+      renderRent();
       renderWonders();
     };
 

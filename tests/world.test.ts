@@ -6,6 +6,54 @@ import type { ToolCallContext } from 'cortico/core/types.ts';
 import { dryMountWorld, fakeWorldContext } from 'cortico/extensions/dry-mount.ts';
 import { GENESIS_DEFAULTS } from '../src/config.ts';
 import { GENESIS } from '../src/definition.ts';
+import {
+  BUILD_SPECS,
+  KILN_STORE_RESOURCES,
+  PIPE_POD_TARGET,
+  POD_CAPACITY,
+  SEALER_STORE_RESOURCES,
+  SHIP_POD_ID,
+  advanceCharter,
+  advanceLife,
+  assertPipeWiring,
+  beginBatteryUpgrade,
+  buyMerchandise,
+  CHARCOAL_PRICE_CREDITS,
+  DRY_FOOD_PRICE_CREDITS,
+  cryoDebtLayers,
+  depositTo,
+  foundSite,
+  habitatStatus,
+  withdrawFrom,
+  migratePipes,
+  shipSupplyStatus,
+  nowPlanetHours,
+  POD_WARN_HOME_HOURS,
+  isTimePaused,
+  pauseTime,
+  resumeTime,
+  reviveDemand,
+  energyAvailable,
+  gridKeyFor,
+  payEnergy,
+  WONDER_SPECS,
+  sealerAt,
+  setStructurePipe,
+  settlePower,
+  startGame,
+  storeCapacityKg,
+  clampTimeAnchors,
+  setSpeed,
+  waitFor,
+  type GameState,
+  type StructureRecord,
+} from '../src/game.ts';
+import { createSystem } from '../src/system.ts';
+import { oxygenLiters } from '../src/units.ts';
+import { infoText } from '../src/info.ts';
+import { advancePlant, growthFactor, harvestPlant, newPlant, NUTRIENT_GROWTH_FLOOR, resourceLabel, waterFactorOf, type PlantRecord } from '../src/flora.ts';
+import { PIPE_BUFFER_KG, SEALER_CAPACITY_KG, KILN_CAPACITY_KG } from '../src/life.ts';
+import { BATTERY_LEVELS, batteryCapacityKj, cloudRentRate } from '../src/trade.ts';
 import type { GenesisPanelState } from '../src/panel-types.ts';
 import { FakeHost } from './helpers/fake-host.ts';
 
@@ -152,13 +200,640 @@ describe('Genesis World', () => {
     await two.stop();
   });
 
-  it('工具表是 44 个，含创世/建造/奇观/倍速', () => {
+  it('工具表是 47 个，含创世/建造/奇观/倍速/管路/施肥/单站作物/暂停', () => {
     const world = makeWorld();
     const names = world.tools().map((tool) => tool.name);
-    expect(names.length).toBe(44);
+    expect(names.length).toBe(47);
     expect(names).toContain('genesis_create');
     expect(names).toContain('genesis_install');
     expect(names).toContain('genesis_wonder');
     expect(names).toContain('genesis_speed');
+    expect(names).toContain('genesis_pipe');
+    expect(names).toContain('genesis_fertilize');
+    expect(names).toContain('genesis_crops');
+    expect(names).toContain('genesis_pause');
+    expect(names).not.toContain('genesis_algae');
+  });
+
+  it('施肥是一个入口、五种料（4.0.0）', () => {
+    const world = makeWorld();
+    const tool = world.tools().find((t) => t.name === 'genesis_fertilize');
+    expect(tool).toBeTruthy();
+    const params = tool!.parameters as { properties: { material: { enum: string[] } }; required?: string[] };
+    expect(params.properties.material.enum).toEqual(['compost', 'ash', 'fertilizer', 'ammonia', 'algae']);
+    expect(params.required ?? []).toEqual([]);
+  });
+
+  it('封装器是容器：只收自己的料与成品（3.7.0）', () => {
+    const sealer = { id: 'sealer-1', kind: 'sealer', siteKey: 'p0@0,0', planetIndex: 0 } as unknown as StructureRecord;
+    expect(storeCapacityKg(sealer)).toBe(SEALER_CAPACITY_KG);
+    for (const resource of SEALER_STORE_RESOURCES) {
+      expect(storeCapacityKg(sealer, resource)).toBe(SEALER_CAPACITY_KG);
+    }
+    expect(storeCapacityKg(sealer, 'iron')).toBe(0);
+    expect(storeCapacityKg(sealer, 'tungsten')).toBe(0);
+  });
+
+  it('sealerAt 只认同一个站点上的封装器（3.7.0）', () => {
+    const state = {
+      structures: [
+        { id: 'sealer-1', kind: 'sealer', siteKey: 'p0@0,0', planetIndex: 0 },
+        { id: 'sealer-2', kind: 'sealer', siteKey: 'p0@5,5', planetIndex: 0 },
+        { id: 'kiln-1', kind: 'kiln', siteKey: 'p0@0,0', planetIndex: 0 },
+      ],
+    } as unknown as GameState;
+    expect(sealerAt(state, 'p0@5,5')?.id).toBe('sealer-2');
+    expect(sealerAt(state, 'p0@0,0')?.id).toBe('sealer-1');
+    expect(sealerAt(state, 'p0@9,9')).toBeUndefined();
+  });
+
+  it('云超算的租金：望远镜 lv2 起才租得出去，费率随等级涨（3.8.0）', () => {
+    expect(cloudRentRate(0)).toBe(0);
+    expect(cloudRentRate(1)).toBe(0);
+    expect(cloudRentRate(2)).toBe(8);
+    expect(cloudRentRate(3)).toBe(10);
+    // 越界的等级不能凭空给费率（存档被手改成 9 时也不能白送信用点）。
+    expect(cloudRentRate(9)).toBe(0);
+  });
+
+  it('云超算是科技线建筑：造价/钨/施工/维护与公开的数值一致（3.8.0）', () => {
+    const spec = BUILD_SPECS.cloud_cluster;
+    expect(spec.charter).toBe('tech');
+    expect(spec.costKj).toBe(600_000);
+    expect(spec.tungsten).toBe(40);
+    expect(spec.buildHours).toBe(4);
+    expect(spec.upkeepKjPerHour).toBe(1_500);
+  });
+
+  it('云超算每小时每座租 4 点、按望远镜等级计价，且排在 S2 机关前面（3.8.0）', () => {
+    const system = createSystem(SPEC);
+    const NOW = 1_700_000_000_000;
+    const base = startGame(system, { starName: '长庚', homeName: '栖原' }, NOW);
+    const home = base.homePlanetIndex;
+    const day = Math.floor(nowPlanetHours(base, NOW) / 24);
+    const cloud = (id: string): StructureRecord =>
+      ({ id, kind: 'cloud_cluster', siteKey: `p${home}@0,0`, planetIndex: home }) as unknown as StructureRecord;
+    // delta 恰好 3 小时：特许结算是按 lastCharterHomeHours 到 nowMs 的差算的。
+    const game = (extra: Partial<GameState>): GameState => ({
+      ...base,
+      charter: 'tech',
+      staff: 8,
+      compute: 500,
+      energyKj: 900_000,
+      upgrades: { ...base.upgrades, telescope: 2 },
+      structures: [...base.structures, cloud('cloud-1'), cloud('cloud-2')],
+      lastCharterHomeHours: nowPlanetHours(base, NOW) - 3,
+      lastPayrollDay: day,
+      lastAttritionDay: day,
+      rentDay: day,
+      ...extra,
+    });
+
+    const lv2 = advanceCharter(system, game({}), NOW).state;
+    expect(lv2.rentedCompute).toBe(24);
+    expect(lv2.rentCreditsToday).toBe(192);
+    expect(lv2.compute).toBe(476);
+
+    const lv3 = advanceCharter(system, game({ upgrades: { ...base.upgrades, telescope: 3 } }), NOW).state;
+    expect(lv3.rentedCompute).toBe(24);
+    expect(lv3.rentCreditsToday).toBe(240);
+
+    // 只有 2 点算力时，云超算先拿走；S2 机关一分钱电都换不到。
+    const ordered = advanceCharter(system, game({ compute: 2, wonders: ['s2_engine'] }), NOW).state;
+    expect(ordered.rentedCompute).toBe(2);
+    expect(ordered.rentCreditsToday).toBe(16);
+    expect(ordered.compute).toBe(0);
+    expect(ordered.energyKj).toBe(900_000);
+
+    // 算力不够时只租存量，不透支。
+    const small = advanceCharter(system, game({ compute: 3 }), NOW).state;
+    expect(small.rentedCompute).toBe(3);
+    expect(small.rentCreditsToday).toBe(24);
+    expect(small.compute).toBe(0);
+  });
+
+  it('云超算的租约按日结算：换日推一条 genesis.rent 并清零今日计数（3.8.0）', () => {
+    const system = createSystem(SPEC);
+    const NOW = 1_700_000_000_000;
+    const base = startGame(system, { starName: '长庚', homeName: '栖原' }, NOW);
+    const home = base.homePlanetIndex;
+    const day = Math.floor(nowPlanetHours(base, NOW) / 24);
+    const state: GameState = {
+      ...base,
+      charter: 'tech',
+      staff: 8,
+      compute: 10,
+      energyKj: 900_000,
+      upgrades: { ...base.upgrades, telescope: 2 },
+      structures: [...base.structures, { id: 'cloud-1', kind: 'cloud_cluster', siteKey: `p${home}@0,0`, planetIndex: home } as unknown as StructureRecord],
+      lastCharterHomeHours: nowPlanetHours(base, NOW) - 3,
+      lastPayrollDay: day,
+      lastAttritionDay: day,
+      rentDay: day - 1,
+      rentedCompute: 10,
+      rentCreditsToday: 80,
+      rentCreditsTotal: 80,
+    };
+    const out = advanceCharter(system, state, NOW);
+    const digest = out.events.find((event) => event.type === 'genesis.rent');
+    expect(digest?.text).toContain('昨天租出去 10 点');
+    expect(digest?.text).toContain('80 信用点');
+    // 昨天那 80 点已经记在累计里；今天 10 点算力只够租 10 点（一座 × 4 点/时 × 3 小时 = 12 点的额度）。
+    expect(out.state.rentCreditsTotal).toBe(80 + 10 * 8);
+    expect(out.state.rentCreditsToday).toBe(10 * 8);
+  });
+
+  it('一株的收成就是主产物：纤维按整株给，生物质是等量副产物（3.8.1）', () => {
+    const genes = { tempOptC: 8, waterNeed: 0.3, growthRate: 1, yield: 1, climateTolerance: 0 };
+    const ripe = { ...newPlant('moss-1', 'moss', genes, 0), stage: 'ripe' as const, progress: 0.95, health: 100 };
+    const moss = harvestPlant(ripe, 0.5, 1);
+    const expected = 3 * 1 * (0.7 + 0.3 * 0.5) * 1;
+    expect(moss.resource).toBe('fiber');
+    expect(moss.resourceKg).toBeCloseTo(expected, 2);
+    expect(moss.biomassKg).toBeCloseTo(expected, 2);
+
+    const colonyPlant = { ...newPlant('algae-1', 'cyanobacteria', genes, 0), biomassKg: 1.05, health: 100 };
+    const colony = harvestPlant(colonyPlant, 0.5, 1);
+    // 收走 (1.05 − 0.05 接种量) 的 60% = 0.6 kg，主产物与生物质各一份。
+    expect(colony.resource).toBe('phycocyanin');
+    expect(colony.resourceKg).toBe(0.6);
+    expect(colony.biomassKg).toBe(0.6);
+  });
+
+  it('养分见底只减速：不进应激、不掉血、也不会停死（3.8.2）', () => {
+    const genes = { tempOptC: 8, waterNeed: 0.3, growthRate: 1, yield: 1, climateTolerance: 0 };
+    const plant = { ...newPlant('moss-starved', 'moss', genes, 0), stage: 'seed' as const, progress: 0.2, health: 100 };
+    const barren = { tempC: 8, wetness: 0.8, fertility: 1, nutrients: { n: 0, p: 0, k: 0, trace: 0 } };
+    const rich = { tempC: 8, wetness: 0.8, fertility: 1, nutrients: { n: 5, p: 5, k: 5, trace: 5 } };
+    const out = advancePlant(plant, barren, 24);
+    expect(out.plant.stress).toBe(false);
+    expect(out.plant.starved).toBe(true);
+    expect(out.plant.health).toBe(100);
+    expect(out.plant.progress).toBeGreaterThan(0.2);
+    const lowFactor = growthFactor(plant, barren);
+    expect(lowFactor).toBeGreaterThan(0);
+    // 养分这一项被压到下限，正好是满肥时的 NUTRIENT_GROWTH_FLOOR 倍。
+    expect(lowFactor).toBeCloseTo(growthFactor(plant, rich) * NUTRIENT_GROWTH_FLOOR, 5);
+
+    // 藻类落在海洋格（养分天生是 0）也照样长，只是慢。蓝藻的温区是 10–45℃，所以换成 30℃。
+    const algaeGenes = { ...genes, tempOptC: 30, waterNeed: 0.5 };
+    const algae = { ...newPlant('algae-starved', 'cyanobacteria', algaeGenes, 0), biomassKg: 0.5, health: 100 };
+    const ocean = { tempC: 30, wetness: 0.8, fertility: 1, nutrients: { n: 0, p: 0, k: 0, trace: 0 } };
+    const grown = advancePlant(algae, ocean, 24);
+    expect(grown.plant.biomassKg).toBeGreaterThan(0.5);
+    expect(grown.plant.stress).toBe(false);
+  });
+
+  it('亚适应激只掉到 25%，出耐受区间才会枯死（3.8.3）', () => {
+    const genes = { tempOptC: 20, waterNeed: 0.4, growthRate: 1, yield: 1, climateTolerance: 0 };
+    const plant: PlantRecord = { ...newPlant('moss-stressed', 'moss', genes, 0), stage: 'seed', progress: 0.3, health: 100 };
+    // 在耐受区间内，但温度离最适 8℃、湿度只比需水高 0.02：env < 0.35，属于亚适应激。
+    const hungry = { tempC: 12, wetness: 0.42, fertility: 1, nutrients: { n: 5, p: 5, k: 5, trace: 5 } };
+    let p: PlantRecord = plant;
+    for (let i = 0; i < 200; i += 1) p = advancePlant(p, hungry, 1).plant;
+    expect(p.stress).toBe(true);
+    expect(p.health).toBe(25);
+
+    // 出耐受区间（太冷）才是真危险：会一路掉到 0 并枯萎。
+    let q: PlantRecord = plant;
+    for (let i = 0; i < 60; i += 1) q = advancePlant(q, { ...hungry, tempC: -60 }, 1).plant;
+    expect(q.health).toBe(0);
+    expect(q.stage).toBe('withering');
+  });
+
+  it('管路：泵只能接净化器，净化器只能接仓库/居所/着陆舱，抽氧提取器只能接居所/着陆舱（3.9.0）', () => {
+    expect(PIPE_POD_TARGET).toBe(SHIP_POD_ID);
+    const system = createSystem(SPEC);
+    const NOW = 1_700_000_000_000;
+    const base = startGame(system, { starName: '长庚', homeName: '栖原' }, NOW);
+    const home = base.homePlanetIndex;
+    const site = `p${home}@0,0`;
+    const at = (id: string, kind: StructureRecord['kind'], extra: Partial<StructureRecord> = {}): StructureRecord =>
+      ({ id, kind, siteKey: site, planetIndex: home, ...extra }) as unknown as StructureRecord;
+    const pump = at('pump-1', 'pump');
+    const purifier = at('purifier-1', 'purifier');
+    const warehouse = at('warehouse-1', 'warehouse');
+    const habitat = at('habitat-1', 'habitat');
+    const extractor = at('extractor-1', 'atmo_extractor');
+    const ammonia = at('extractor-2', 'atmo_extractor', { extractGas: 'ammonia' });
+    const state: GameState = {
+      ...base,
+      structures: [pump, purifier, warehouse, habitat, extractor, ammonia],
+    };
+
+    // 泵：只能接净化器。
+    expect(() => assertPipeWiring(system, state, pump, 'warehouse-1')).toThrow(/只能接净化器/);
+    expect(() => assertPipeWiring(system, state, pump, 'purifier-1')).not.toThrow();
+    // 净化器：仓库/居所/着陆舱都可以，净化器接另一个净化器不行。
+    expect(() => assertPipeWiring(system, state, purifier, 'warehouse-1')).not.toThrow();
+    expect(() => assertPipeWiring(system, state, purifier, 'habitat-1')).not.toThrow();
+    expect(() => assertPipeWiring(system, state, purifier, PIPE_POD_TARGET)).not.toThrow();
+    expect(() => assertPipeWiring(system, state, purifier, 'purifier-1')).toThrow(/出口不能接自己/);
+    const otherPurifier = at('purifier-2', 'purifier');
+    const twoPurifiers: GameState = { ...state, structures: [...state.structures, otherPurifier] };
+    expect(() => assertPipeWiring(system, twoPurifiers, purifier, 'purifier-2')).toThrow(/只能接仓库/);
+    // 抽氧提取器：只能接居所/着陆舱；抽氨的走货舱，不用管。
+    expect(() => assertPipeWiring(system, state, extractor, 'warehouse-1')).toThrow(/只能接居所或着陆舱/);
+    expect(() => assertPipeWiring(system, state, extractor, 'habitat-1')).not.toThrow();
+    expect(() => assertPipeWiring(system, state, extractor, PIPE_POD_TARGET)).not.toThrow();
+    expect(() => assertPipeWiring(system, state, ammonia, 'habitat-1')).toThrow(/不用接管路/);
+
+    // 拆管与接管的文案。
+    const wired = setStructurePipe(system, state, 'pump-1', 'purifier-1');
+    expect(wired.state.structures.find((s) => s.id === 'pump-1')?.pipesOut).toBe('purifier-1');
+    expect(wired.text).toContain('接好了');
+    const unwired = setStructurePipe(system, wired.state, 'pump-1', undefined);
+    expect(unwired.state.structures.find((s) => s.id === 'pump-1')?.pipesOut).toBeUndefined();
+
+    // 旧档迁移：没接管的泵自动接同站点的净化器；所有没接的源都会补上，且幂等。
+    const migrated = migratePipes(system, state);
+    expect(migrated.wired).toBeGreaterThanOrEqual(1);
+    expect(migrated.state.structures.find((s) => s.id === 'pump-1')?.pipesOut).toBe('purifier-1');
+    expect(migrated.state.structures.find((s) => s.id === 'purifier-1')?.pipesOut).toBe('warehouse-1');
+    expect(migrated.state.structures.find((s) => s.id === 'extractor-1')?.pipesOut).toBe('habitat-1');
+    expect(migratePipes(system, migrated.state).wired).toBe(0);
+
+    // 净化器有个 200 kg 的原水缓冲，别的资源还是倒不进去。
+    expect(storeCapacityKg(purifier)).toBe(PIPE_BUFFER_KG);
+    expect(storeCapacityKg(purifier, 'water')).toBe(PIPE_BUFFER_KG);
+    expect(storeCapacityKg(purifier, 'iron')).toBe(0);
+  });
+
+  it('活性炭与水链在手册里查得到（3.9.1）', () => {
+    const charcoal = infoText('活性炭');
+    expect(charcoal).toContain('活性炭');
+    expect(charcoal).toContain('炭化炉');
+    expect(infoText('charcoal')).toContain('活性炭');
+
+    const drink = infoText('饮用水');
+    expect(drink).toContain('净化器');
+    expect(infoText('氧气瓶')).toContain('封装器');
+  });
+
+  it('炭化炉是容器：只收生物质与自己的产物（3.9.2）', () => {
+    const kiln = { id: 'kiln-1', kind: 'kiln', siteKey: 'p1@0,0', planetIndex: 1 } as StructureRecord;
+    expect(KILN_STORE_RESOURCES).toEqual(['biomass', 'charcoal', 'ash']);
+    expect(storeCapacityKg(kiln)).toBe(KILN_CAPACITY_KG);
+    for (const resource of KILN_STORE_RESOURCES) {
+      expect(storeCapacityKg(kiln, resource)).toBe(KILN_CAPACITY_KG);
+    }
+    expect(storeCapacityKg(kiln, 'iron')).toBe(0);
+  });
+
+  it('水分倍率：刚过需水线就接近满速（4.2.0）', () => {
+    const genes = { tempOptC: 18, waterNeed: 0.3, growthRate: 1, yield: 1, climateTolerance: 0 };
+    const plant = newPlant('water-1', 'moss', genes, 0);
+    const climate = (wetness: number) => ({
+      tempC: 18,
+      wetness,
+      fertility: 1,
+      nutrients: { n: 1, p: 1, k: 1, trace: 1 },
+    });
+    // 没过需水线：一点不长，也不进应激。
+    expect(waterFactorOf(plant, climate(0.3))).toBe(0);
+    expect(waterFactorOf(plant, climate(0.29))).toBe(0);
+    // 刚过线一点点：已经得到接近满速的倍率（以前这里只有 0.02）。
+    expect(waterFactorOf(plant, climate(0.31))).toBeCloseTo(0.18, 2);
+    expect(waterFactorOf(plant, climate(0.34))).toBeCloseTo(0.72, 2);
+    // 过线 0.05 就 0.9，过线 0.15 满格。
+    expect(waterFactorOf(plant, climate(0.35))).toBeCloseTo(0.9, 2);
+    expect(waterFactorOf(plant, climate(0.4))).toBeCloseTo(0.95, 2);
+    expect(waterFactorOf(plant, climate(0.45))).toBe(1);
+    expect(waterFactorOf(plant, climate(0.9))).toBe(1);
+    // 生长因子跟着水分走：够水时不再被水分拖成零点几。
+    const wet = growthFactor(plant, climate(0.36));
+    const dry = growthFactor(plant, climate(0.32));
+    expect(wet).toBeGreaterThan(dry);
+    expect(wet).toBeGreaterThan(0.8);
+  });
+
+  it('休眠损耗：宽限 72 母星时，之后每 24 小时一层，最多 5 层（4.3.0）', () => {
+    const at = (hours: number): GameState => ({ cryoShortHours: hours }) as unknown as GameState;
+    expect(cryoDebtLayers(at(0))).toBe(0);
+    expect(cryoDebtLayers(at(72))).toBe(0);
+    // 刚过宽限线只过了 1 小时，还没满一层。
+    expect(cryoDebtLayers(at(73))).toBe(0);
+    expect(cryoDebtLayers(at(96))).toBe(1);
+    expect(cryoDebtLayers(at(120))).toBe(2);
+    // 攒到 5 层就封顶，不会无限涨。
+    expect(cryoDebtLayers(at(200))).toBe(5);
+    expect(cryoDebtLayers(at(400))).toBe(5);
+
+    // 没有断供：只收 24 小时的垫底补给（20 人 × 每人每时 0.005 kg 粮 / 0.02 L 水 / 0.007 kg 氧）。
+    const clean = reviveDemand(at(0), 20);
+    expect(clean.layers).toBe(0);
+    expect(clean.food).toBeCloseTo(2.4, 2);
+    expect(clean.water).toBeCloseTo(9.6, 2);
+    expect(clean.oxygen).toBeCloseTo(3.36, 2);
+
+    // 断供攒到 2 层：每人每层再补 0.4 kg 粮、0.5 L 水、0.1 kg 氧。
+    const debt = reviveDemand(at(120), 20);
+    expect(debt.layers).toBe(2);
+    expect(debt.food).toBeCloseTo(2.4 + 20 * 2 * 0.4, 2);
+    expect(debt.water).toBeCloseTo(9.6 + 20 * 2 * 0.5, 2);
+    expect(debt.oxygen).toBeCloseTo(3.36 + 20 * 2 * 0.1, 2);
+  });
+
+  it('暂停：时钟停住，继续时不跳时间，在途时刻一起后移（4.4.0）', () => {
+    const system = createSystem({ seed: 246810, starMass: 1, planetCount: 4, maxMoons: 2 });
+    const T0 = 1_700_000_000_000;
+    const base = startGame(system, { starName: '长庚', homeName: '栖原' }, T0);
+    const before = nowPlanetHours(base, T0 + 10 * base.msPerPlanetHour);
+
+    // 暂停在 T0 之后的某一刻：之后无论现实过多久，母星时都不动。
+    const pausedAt = T0 + 10 * base.msPerPlanetHour;
+    const paused = pauseTime(base, pausedAt);
+    expect(isTimePaused(paused)).toBe(true);
+    expect(nowPlanetHours(paused, pausedAt + 500 * base.msPerPlanetHour)).toBeCloseTo(before, 6);
+    // 重复暂停不动锚点。
+    expect(pauseTime(paused, pausedAt + 9999)).toBe(paused);
+
+    // 继续：epoch 整体后移「暂停了多久」，于是恢复后第一刻正好接上暂停那一刻。
+    const resumed = resumeTime(paused, pausedAt + 500 * base.msPerPlanetHour);
+    expect(isTimePaused(resumed)).toBe(false);
+    expect(nowPlanetHours(resumed, pausedAt + 500 * base.msPerPlanetHour)).toBeCloseTo(before, 6);
+    // 之后每过一个星球时，时钟就往前走一格。
+    expect(nowPlanetHours(resumed, pausedAt + 501 * base.msPerPlanetHour)).toBeCloseTo(before + 1, 6);
+    // 没暂停时 resume 是空操作。
+    expect(resumeTime(resumed, pausedAt)).toBe(resumed);
+  });
+
+  it('蓄电池每一级都买得起：造价不超过上一级的上限（4.5.1）', () => {
+    // 造价 > 上一级上限 = 「买不起因为装不下」：攒到顶也开不了工，存档卡死。
+    for (const spec of BATTERY_LEVELS) {
+      expect(spec.costKj).toBeLessThanOrEqual(batteryCapacityKj(spec.level - 1));
+    }
+
+    const system = createSystem({ seed: 20241125, starMass: 1, planetCount: 4, maxMoons: 2 });
+    const base = startGame(system, { starName: '长庚', homeName: '栖原' }, 1_700_000_000_000);
+    // lv0 满电正好 100,000：升 lv1 要 80,000，必须能开工。
+    const ready: GameState = {
+      ...base,
+      energyKj: batteryCapacityKj(0),
+      inventory: { ...base.inventory, silica: 10, fiber: 10 },
+    };
+    const job = beginBatteryUpgrade(ready, 1_700_000_000_000);
+    expect(job.state.energyKj).toBe(batteryCapacityKj(0) - 80_000);
+    expect(job.text).toMatch(/蓄电池/);
+
+    // 电量低于造价时仍然要明确拒绝，而不是静默。
+    expect(() => beginBatteryUpgrade({ ...ready, energyKj: 10_000 }, 1_700_000_000_000)).toThrow(/能量不够/);
+  });
+
+  it('电网见底时缺口只按小时补扣，不会被乘两次（4.6.2）', () => {
+    const system = createSystem({ seed: 999331, starMass: 1, planetCount: 4, maxMoons: 2 });
+    const t0 = 1_700_000_000_000;
+    const base = startGame(system, { starName: '长庚', homeName: '栖原' }, t0);
+    const home = base.homePlanetIndex;
+    const upkeep = BUILD_SPECS.rectifier.upkeepKjPerHour + BUILD_SPECS.purifier.upkeepKjPerHour;
+    const anchored: GameState = {
+      ...base,
+      energyKj: 100_000,
+      grids: { [gridKeyFor(home)]: 0 },
+      lastSettledHomeHours: nowPlanetHours(base, t0),
+      structures: [
+        { id: 'rect-1', kind: 'rectifier', siteKey: `p${home}@0.0,0.0`, planetIndex: home },
+        { id: 'pur-1', kind: 'purifier', siteKey: `p${home}@0.0,0.0`, planetIndex: home },
+      ] as StructureRecord[],
+    };
+    const hours = 10;
+    const settled = settlePower(system, anchored, t0 + hours * base.msPerPlanetHour);
+    // 电网是空的，缺口应恰好是「每小时维护费 × 小时数」；乘两次会变成 100 倍。
+    expect(settled.energyKj).toBeCloseTo(100_000 - upkeep * hours, 0);
+  });
+
+  it('活性炭在背包里要显示中文名，不是 undefined（4.6.2）', () => {
+    expect(resourceLabel('charcoal')).toBe('活性炭');
+    expect(resourceLabel('dry_food')).toBe('干粮');
+    expect(resourceLabel('biomass')).toBe('生物质');
+    expect(resourceLabel('nope')).toBe('nope');
+  });
+
+  it('站点堆场可以存取：只列有东西的，取的时候要站在站点上（4.6.1）', () => {
+    const system = createSystem({ seed: 271828, starMass: 1, planetCount: 4, maxMoons: 2 });
+    const base = startGame(system, { starName: '长庚', homeName: '栖原' }, 1_700_000_000_000);
+    const withStuff: GameState = { ...base, inventory: { ...base.inventory, biomass: 20 } };
+
+    // 找一块陆地建站（着陆点可能正好在水面上）。
+    let found: { state: GameState; text: string } | null = null;
+    let atLat = 0;
+    let atLon = 0;
+    for (let lat = -60; lat <= 60 && !found; lat += 10) {
+      for (let lon = -180; lon < 180 && !found; lon += 10) {
+        try {
+          found = foundSite(system, withStuff, lat, lon, 1_700_000_000_000);
+          atLat = lat;
+          atLon = lon;
+        } catch {
+          /* 水面或太陡，换一格 */
+        }
+      }
+    }
+    if (!found) throw new Error('这张地表找不到能建站的陆地');
+    const key = found.state.sites[found.state.sites.length - 1]!.key;
+    const standing: GameState = {
+      ...found.state,
+      location: found.state.location ? { ...found.state.location, latDeg: atLat, lonDeg: atLon } : null,
+    };
+
+    const put = depositTo(standing, `site:${key}`, 'biomass', 8);
+    expect(put.state.siteStores[key]!.biomass).toBeCloseTo(8, 3);
+    expect(put.state.inventory.biomass).toBeCloseTo(12, 3);
+
+    const back = withdrawFrom(put.state, `site:${key}`, 'biomass', 3);
+    expect(back.state.siteStores[key]!.biomass).toBeCloseTo(5, 3);
+    expect(back.state.inventory.biomass).toBeCloseTo(15, 3);
+
+    expect(() => withdrawFrom(put.state, `site:${key}`, 'biomass', 999)).toThrow(/堆场上没有那么多/);
+
+    // 取空之后连键一起删掉，列表里就不会再出现这个空堆场。
+    const empty = withdrawFrom(back.state, `site:${key}`, 'biomass', 5);
+    expect(empty.state.siteStores[key]).toBeUndefined();
+
+    // 站远了取不了（存也一样）。
+    const away = {
+      ...put.state,
+      location: put.state.location ? { ...put.state.location, lonDeg: put.state.location.lonDeg + 120 } : null,
+    };
+    expect(() => withdrawFrom(away, `site:${key}`, 'biomass', 1)).toThrow(/走到站点上/);
+  });
+
+  it('买大件先扣背包，再扣本地电网；两边都不够才报错（4.6.0）', () => {
+    const system = createSystem({ seed: 314159, starMass: 1, planetCount: 4, maxMoons: 2 });
+    const base = startGame(system, { starName: '长庚', homeName: '栖原' }, 1_700_000_000_000);
+    const home = base.homePlanetIndex;
+    const key = gridKeyFor(home);
+    const withGrid: GameState = { ...base, energyKj: 3_000, grids: { [key]: 100_000 } };
+
+    // 背包先出手，剩下的才找电网。
+    const paid = payEnergy(withGrid, home, 50_000, '测试');
+    expect(paid.energyKj).toBe(0);
+    expect(paid.grids[key]).toBeCloseTo(53_000, 3);
+
+    // 背包够的时候电网一分不动。
+    const batteryOnly = payEnergy({ ...withGrid, energyKj: 60_000 }, home, 50_000, '测试');
+    expect(batteryOnly.energyKj).toBe(10_000);
+    expect(batteryOnly.grids[key]).toBe(100_000);
+    expect(energyAvailable(withGrid, home)).toBeCloseTo(103_000, 3);
+
+    // 两边都不够：报错并说清各有多少。
+    expect(() => payEnergy({ ...base, grids: {} }, home, 10_000_000, '奇观')).toThrow(/能量不够/);
+    expect(() => payEnergy({ ...base, grids: { [key]: 1 } }, home, 10_000_000, '奇观')).toThrow(/电网/);
+
+    // 设计约束：单件建筑的造价不超过 3,000,000 kJ（更贵的用维护费表达）。
+    for (const spec of Object.values(WONDER_SPECS)) {
+      expect(spec.costKj).toBeLessThanOrEqual(3_000_000);
+    }
+  });
+
+  it('商店补给：活性炭与干粮按公斤卖、信用点结账、有日限额（4.5.0）', () => {
+    const system = createSystem({ seed: 13579, starMass: 1, planetCount: 4, maxMoons: 2 });
+    const T0 = 1_700_000_000_000;
+    const base = startGame(system, { starName: '长庚', homeName: '栖原' }, T0);
+    // 望远镜 lv1：每天 12:00–14:00 开门；取 13:00 这一刻，商人正在。
+    const lv1 = { ...base.upgrades, telescope: 1 };
+    const open = { ...base, upgrades: lv1, credits: 1_000 };
+    const at = (h: number) => T0 + h * base.msPerPlanetHour;
+
+    const charcoal = buyMerchandise(open, 'charcoal', at(13), 5);
+    expect(charcoal.state.inventory.charcoal).toBeCloseTo(5, 3);
+    expect(charcoal.state.credits).toBe(1_000 - 5 * CHARCOAL_PRICE_CREDITS);
+    expect(charcoal.text).toMatch(/活性炭/);
+
+    // 干粮同理，单独计价。
+    const food = buyMerchandise(open, 'dry_food', at(13), 2);
+    expect(food.state.inventory.dry_food).toBeCloseTo(2, 3);
+    expect(food.state.credits).toBe(1_000 - 2 * DRY_FOOD_PRICE_CREDITS);
+
+    // 日限额：再买 30 kg 只能买到 20 kg 封顶。
+    const full = buyMerchandise(charcoal.state, 'charcoal', at(13), 30);
+    expect(full.state.inventory.charcoal).toBeCloseTo(20, 3);
+    expect(() => buyMerchandise(full.state, 'charcoal', at(13), 1)).toThrow(/买满/);
+
+    // 不在营业时间、没有望远镜、信用点不够，都要明确拒绝。
+    expect(() => buyMerchandise(open, 'charcoal', at(20), 1)).toThrow(/商人/);
+    expect(() => buyMerchandise({ ...base, credits: 1_000 }, 'charcoal', at(13), 1)).toThrow(/望远镜/);
+    expect(() => buyMerchandise({ ...open, credits: 10 }, 'dry_food', at(13), 1)).toThrow(/信用点不够/);
+  });
+
+  it('居所与着陆舱收干粮：1 kg 干粮顶 1.67 kg 新鲜，先吃新鲜货（4.7.0）', () => {
+    const system = createSystem({ seed: 314159, starMass: 1, planetCount: 4, maxMoons: 2 });
+    const t0 = 1_700_000_000_000;
+    const base = startGame(system, { starName: '长庚', homeName: '栖原' }, t0);
+    const home = base.homePlanetIndex;
+    const siteKey = `p${home}@0.0,0.0`;
+
+    const habitat: StructureRecord = { id: 'hab-1', kind: 'habitat', siteKey, planetIndex: home, awake: 2, builtHomeHours: 0 };
+    // 容量：居所口粮 300 kg + 干粮 180 kg；着陆舱 40 kg + 干粮 24 kg（舱不走 storeCapacityKg）。
+    expect(storeCapacityKg(habitat, 'dry_food')).toBe(180);
+    expect(POD_CAPACITY.dry_food).toBe(24);
+
+    const seeded: GameState = {
+      ...base,
+      energyKj: 900_000,
+      structures: [habitat],
+      // 只有干粮，没有新鲜作物：2 个人 10 小时要 0.5 kg 新鲜当量 → 0.3 kg 干粮。
+      stores: { 'hab-1': { dry_food: 10, water_drink: 100, oxygen: 20 } },
+      siteStores: { [siteKey]: {} },
+      lastLifeHomeHours: nowPlanetHours(base, t0),
+    };
+    const after = advanceLife(system, seeded, t0 + 10 * base.msPerPlanetHour).state;
+    expect(after.stores['hab-1']?.dry_food).toBeCloseTo(9.7, 2);
+    // 没饿到回休眠舱。
+    expect(after.structures.find((s) => s.id === 'hab-1')?.awake).toBe(2);
+    // 面板/模型看到的总粮要把干粮折进去（10 kg 干粮 ≈ 16.67 kg 新鲜当量）。
+    const shown = habitatStatus(seeded)[0]!;
+    expect(shown.food).toBeCloseTo(10 * (1 / 0.6), 1);
+    expect(shown.dryFood).toBe(10);
+
+    // 新鲜货优先：舱里同时有 1 kg 新鲜和 10 kg 干粮时，先吃新鲜。
+    const mixed: GameState = {
+      ...seeded,
+      stores: { 'hab-1': { biomass: 1, dry_food: 10, water_drink: 100, oxygen: 20 } },
+    };
+    const mixedAfter = advanceLife(system, mixed, t0 + 10 * base.msPerPlanetHour).state;
+    // 10 小时正好吃 0.5 kg：全从新鲜里出，剩 0.5 kg，干粮不动。
+    expect(mixedAfter.stores['hab-1']?.biomass).toBeCloseTo(0.5, 2);
+    expect(mixedAfter.stores['hab-1']?.dry_food).toBeCloseTo(10, 2);
+  });
+
+  it('着陆舱警戒线是 48 母星时，氧气按升显示（4.7.2）', () => {
+    const system = createSystem({ seed: 271828, starMass: 1, planetCount: 4, maxMoons: 2 });
+    const t0 = 1_700_000_000_000;
+    const base = startGame(system, { starName: '长庚', homeName: '栖原' }, t0);
+    expect(POD_WARN_HOME_HOURS).toBe(48);
+    // 1 kg 氧 ≈ 700 L；每人每母星时 0.007 kg → 4.9 L。
+    expect(oxygenLiters(1)).toBe(700);
+    expect(oxygenLiters(24)).toBe(16_800);
+    expect(oxygenLiters(0.007)).toBe(5);
+
+    // 20 人睡着：粮 0.1 kg/h、水 0.4 L/h、氧 0.14 kg/h。给 5.5 kg 粮 ≈ 55 小时（floor 后可能是 54）。
+    const seeded: GameState = {
+      ...base,
+      stores: { ...base.stores, pod: { biomass: 5.5, water_drink: 100, oxygen: 100 } },
+      lastLifeHomeHours: nowPlanetHours(base, t0),
+    };
+    expect(shipSupplyStatus(seeded).hoursLeft).toBeGreaterThanOrEqual(54);
+    const res = advanceLife(system, seeded, t0 + 10 * base.msPerPlanetHour);
+    // 10 小时后只剩 45 小时上下，跨过 48 的警戒线 → 推一条带「警戒线」的 lowstock。
+    expect(res.state.stores.pod?.biomass).toBeCloseTo(4.5, 2);
+    const hoursAfter = shipSupplyStatus(res.state).hoursLeft ?? 0;
+    expect(hoursAfter).toBeLessThanOrEqual(48);
+    expect(hoursAfter).toBeGreaterThanOrEqual(44);
+    expect(shipSupplyStatus(res.state).limiting).toBe('food');
+
+    // 氧气满 24 kg 只够 171 小时；真正卡住的是水（28 L → 70 小时）。
+    const waterShort: GameState = {
+      ...base,
+      stores: { ...base.stores, pod: { biomass: 40, water_drink: 28, oxygen: 24 } },
+    };
+    const w = shipSupplyStatus(waterShort);
+    expect(w.oxygen).toBe(24);
+    expect(w.hoursLeft).toBe(70);
+    expect(w.limiting).toBe('water');
+    // 只留氧、其余充足时，限制项才是氧。
+    const oxygenOnly: GameState = {
+      ...base,
+      stores: { ...base.stores, pod: { biomass: 40, water_drink: 160, oxygen: 24 } },
+    };
+    expect(shipSupplyStatus(oxygenOnly).hoursLeft).toBe(171);
+    expect(shipSupplyStatus(oxygenOnly).limiting).toBe('oxygen');
+    const warned = res.events.find((e) => e.type === 'genesis.lowstock' && /警戒线/.test(e.text));
+    expect(warned).toBeTruthy();
+    expect(warned?.text).toMatch(/48 母星时/);
+    expect(warned?.text).toMatch(/L/);
+  });
+
+  it('倍速下等 N 母星时就走 N 小时，不会把作物时钟顶到未来（4.7.3）', () => {
+    const system = createSystem({ seed: 8128, starMass: 1, planetCount: 4, maxMoons: 2 });
+    const t0 = Date.UTC(2026, 4, 1);
+    let state = startGame(system, { starName: '长庚', homeName: '栖原' }, t0);
+    state = setSpeed(state, 200, t0);
+    const before = nowPlanetHours(state, t0);
+    const result = waitFor(system, state, t0, { hours: 10 });
+    const after = nowPlanetHours(result.state, t0);
+    // 时钟正好走 10 小时——4.7.3 之前这里会走 2000 小时。
+    expect(after - before).toBeCloseTo(10, 5);
+    // 作物锚点不能被推到未来，否则下一 tick 的 delta < 0、永远不长。
+    expect(result.state.lastFloraHomeHours).toBeLessThanOrEqual(after + 1e-6);
+    expect(result.state.lastSettledHomeHours).toBeLessThanOrEqual(after + 1e-6);
+  });
+
+  it('锚点在未来的旧档会被夹回现在（4.7.3）', () => {
+    const system = createSystem({ seed: 9191, starMass: 1, planetCount: 4, maxMoons: 2 });
+    const t0 = Date.UTC(2026, 4, 2);
+    const state = startGame(system, { starName: '长庚', homeName: '栖原' }, t0);
+    const nowHome = nowPlanetHours(state, t0);
+    const broken: GameState = {
+      ...state,
+      lastFloraHomeHours: nowHome + 20_000,
+      lastSettledHomeHours: nowHome + 20_000,
+    };
+    const fixed = clampTimeAnchors(broken, nowHome);
+    expect(fixed.clamped).toContain('lastFloraHomeHours');
+    expect(fixed.state.lastFloraHomeHours).toBe(nowHome);
+    expect(fixed.state.lastSettledHomeHours).toBe(nowHome);
+    // 正常锚点不动。
+    expect(clampTimeAnchors(state, nowHome).clamped).toEqual([]);
   });
 });

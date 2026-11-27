@@ -66,6 +66,7 @@ export {
   planetHasGrid,
   rectifierAt,
   transferGridEnergy,
+  gridTapDirection,
   tungstenCostFor,
   beginInterstellar,
   beginSparkPlugUpgrade,

@@ -5,6 +5,7 @@
  */
 import type { WebUiPanel } from 'cortico/web/shared/client-panel.ts';
 import type { GenesisPanelState } from '../../panel-types.ts';
+import { oxygenLiters, POD_LIMIT_LABELS } from '../../units.ts';
 import { text } from '../i18n.ts';
 import { createShell, emptyText } from '../shell.ts';
 import { errorText } from '../ui-kit.ts';
@@ -75,8 +76,23 @@ const panel: WebUiPanel = {
       );
       const ship = state.power?.ship;
       if (ship && ship.sleepers > 0) {
-        const hours = ship.hoursLeft === null ? '—' : `${num(ship.hoursLeft)} 母星时`;
-        peopleCard.append(ctx.ui.h('div', 'gx-faint', `舱里：粮 ${num(ship.food, 1)} kg · 水 ${num(ship.water)} L · 氧 ${num(ship.oxygen, 1)} kg · 还能撑 ${hours}`));
+        const hours = ship.hoursLeft === null ? '—' : `${num(ship.hoursLeft)} 母星时${ship.limiting ? `（${POD_LIMIT_LABELS[ship.limiting]}先用完）` : ''}`;
+        const dry = ship.dryFood && ship.dryFood > 0 ? `（其中干粮 ${num(ship.dryFood, 1)} kg）` : '';
+        peopleCard.append(ctx.ui.h('div', 'gx-faint', `舱里：粮 ${num(ship.food, 1)} kg${dry} · 水 ${num(ship.water)} L · 氧 ${num(oxygenLiters(ship.oxygen))} L · 还能撑 ${hours}（警戒线 ${num(ship.warnHours ?? 48)} 母星时）`));
+        const layers = ship.debtLayers ?? 0;
+        const shortHours = ship.cryoShortHours ?? 0;
+        if (shortHours > 0) {
+          const cost = `叫醒一批要先补 ${num(ship.reviveFood ?? 0, 1)} kg 粮、${num(ship.reviveWater ?? 0)} L 水、${num(oxygenLiters(ship.reviveOxygen ?? 0))} L 氧`;
+          peopleCard.append(
+            ctx.ui.h(
+              'div',
+              layers > 0 ? 'gx-bad' : 'gx-faint',
+              `断供 ${num(shortHours)} 母星时 · 休眠损耗 ${layers}/5 层 · ${cost}`,
+            ),
+          );
+        } else {
+          peopleCard.append(ctx.ui.h('div', 'gx-faint', '补给还够，没有攒下休眠损耗。'));
+        }
         peopleCard.append(ctx.ui.h('div', 'gx-faint', '舱空了不会自动去仓库拿货：补舱用仓库的 deposit，building 填「pod」。'));
       }
       if (awake > 0) {
@@ -91,8 +107,9 @@ const panel: WebUiPanel = {
       for (const habitat of state?.habitats ?? []) {
         const rowEl = ctx.ui.h('div', 'gx-item');
         rowEl.append(ctx.ui.h('span', 'gx-num', `${habitat.nickname} · ${habitat.awake}/${habitat.awake + habitat.dormant} 人`));
+        const dryH = habitat.dryFood && habitat.dryFood > 0 ? `（其中干粮 ${num(habitat.dryFood, 1)}）` : '';
         rowEl.append(
-          ctx.ui.h('span', 'gx-dim', `粮 ${num(habitat.food, 1)} · 水 ${num(habitat.water)} · 氧 ${num(habitat.oxygen, 1)} · 还能撑 ${num(habitat.hoursLeft)} 时`),
+          ctx.ui.h('span', 'gx-dim', `粮 ${num(habitat.food, 1)}${dryH} · 水 ${num(habitat.water)} · 氧 ${num(oxygenLiters(habitat.oxygen))} L · 还能撑 ${num(habitat.hoursLeft)} 时`),
         );
         const structure = (state?.structures ?? []).find((item) => item.siteKey && item.kind === 'habitat' && item.interiorC !== undefined);
         if (structure?.interiorC !== undefined) {

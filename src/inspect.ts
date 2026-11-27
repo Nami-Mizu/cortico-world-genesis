@@ -1,10 +1,15 @@
 import {
+  COLONY_INOCULUM_KG,
   growthFactor,
+  NUTRIENT_GROWTH_FLOOR,
   NUTRIENT_IDS,
   NUTRIENT_LABELS,
   NUTRIENT_NEEDS,
+  RESOURCE_LABELS,
+  SUBCOMFORT_HEALTH_FLOOR,
   scarcestNutrient,
   SPECIES,
+  waterFactorOf,
   type ClimateSample,
   type PlantRecord,
 } from './flora.ts';
@@ -35,7 +40,7 @@ function pieces(plant: PlantRecord, climate: ClimateSample): {
   const inBand = climate.tempC >= spec.tempMinC && climate.tempC <= spec.tempMaxC;
   const span = climate.tempC >= t ? Math.max(1e-6, spec.tempMaxC - t) : Math.max(1e-6, t - spec.tempMinC);
   const temp = inBand ? Math.max(0, Math.min(1, 1 - Math.abs(climate.tempC - t) / span)) : 0;
-  const water = Math.max(0, Math.min(1, (climate.wetness - plant.genes.waterNeed) / 0.5));
+  const water = waterFactorOf(plant, climate);
   const need = NUTRIENT_NEEDS[plant.species];
   let nutrient = 1;
   if (climate.nutrients) {
@@ -51,7 +56,8 @@ function pieces(plant: PlantRecord, climate: ClimateSample): {
 /** 生长因子的一句话拆解。 */
 export function growFactorText(plant: PlantRecord, climate: ClimateSample): string {
   const p = pieces(plant, climate);
-  return `温度 ×${round2(p.temp)} · 水分 ×${round2(p.water)} · 养分 ×${round2(p.nutrient)} · 肥力 ×${round2(p.fertility)} → 合计 ×${round2(p.total)}`;
+  const note = p.nutrient < 0.15 ? '（养分见底：只减速，不伤苗）' : '';
+  return `温度 ×${round2(p.temp)} · 水分 ×${round2(p.water)} · 养分 ×${round2(p.nutrient)} · 肥力 ×${round2(p.fertility)} → 合计 ×${round2(p.total)}${note}`;
 }
 
 /** 按当前气候还要多少母星时。0 表示已经到顶。 */
@@ -81,7 +87,7 @@ export function inspectPlantText(plant: PlantRecord, climate: ClimateSample, sit
   const lines: string[] = [];
   lines.push(`${spec.name}（${plant.id}）· ${siteLabel}`);
   lines.push(
-    `  阶段：${plant.stage} · 进度 ${pct(plant.progress)} · 健康 ${healthPct(plant.health)}${plant.stress ? ' · 应激' : ''}${plant.starved ? ' · 缺肥（停长）' : ''}${plant.bred ? ' · 已留过种' : ''}`,
+    `  阶段：${plant.stage} · 进度 ${pct(plant.progress)} · 健康 ${healthPct(plant.health)}${plant.stress ? ' · 应激' : ''}${plant.starved ? ' · 缺肥（长得慢）' : ''}${plant.bred ? ' · 已留过种' : ''}`,
   );
   lines.push(
     `  基因：最适 ${plant.genes.tempOptC}℃ · 需水 ${plant.genes.waterNeed} · 长速 ×${plant.genes.growthRate} · 产量 ×${plant.genes.yield} · 耐人工气候 ${plant.genes.climateTolerance ?? 0}`,
@@ -100,19 +106,39 @@ export function inspectPlantText(plant: PlantRecord, climate: ClimateSample, sit
     lines.push('  养分：这块地没有养分记录。');
   }
   lines.push(`  生长：${growFactorText(plant, climate)}`);
+  const outside = climate.tempC < spec.tempMinC || climate.tempC > spec.tempMaxC || climate.wetness < plant.genes.waterNeed;
+  if (plant.stress && !outside) {
+    const comfort = round2(p.temp * p.water);
+    const tempGap = round2(Math.abs(climate.tempC - plant.genes.tempOptC));
+    const waterGap = round2(climate.wetness - plant.genes.waterNeed);
+    lines.push(
+      `  健康在掉（−1.2/时）：温度 ×${round2(p.temp)} × 水分 ×${round2(p.water)} = ×${comfort}，低于 0.35 的舒适线——温度离最适 ${tempGap}℃、湿度只比需水高 ${waterGap}。掉到 ${SUBCOMFORT_HEALTH_FLOOR}% 就停住，不会枯死；挪到更暖/更湿的格子或进温室就会回血。`,
+    );
+  }
   const hours = hoursLeft(plant, climate);
   if (p.total <= 0) {
     lines.push(
-      p.nutrient <= 0
-        ? '  现在不长是因为缺肥：它不会死，也不会应激，只是这一茬停在原地——补肥或换块地。'
-        : '  现在完全不长：看上面哪一项是 ×0，先把它补上（温度/湿度）。',
+      p.temp <= 0 || p.water <= 0
+        ? '  现在完全不长：温度或水分是 ×0——它已经在应激了，先把它挪到舒坦的地方。'
+        : '  现在完全不长：看上面哪一项是 ×0，先把它补上。',
+    );
+  } else if (p.nutrient < 0.15) {
+    lines.push(
+      `  养分见底：它不会死、也不会应激，只是长得慢（养分这一项压到 ×${NUTRIENT_GROWTH_FLOOR} 左右）——补肥能加快，不补也能慢慢长。`,
     );
   } else if (hours !== null) {
     lines.push(hours <= 0 ? '  可以收了。' : `  按这个速度还要 ${hours} 母星时。`);
   }
   if (spec.model === 'individual') {
     const yieldKg = spec.yieldKg * plant.genes.yield * (0.7 + 0.3 * climate.fertility) * (0.5 + 0.5 * Math.min(1, p.nutrient));
-    lines.push(`  预计收成：${round2(yieldKg)} kg ${spec.resource}（按当前肥力与养分）`);
+    const label = RESOURCE_LABELS[spec.resource] ?? spec.resource;
+    const byproduct = spec.resource === 'biomass' ? '' : ` + ${round2(yieldKg)} kg 生物质`;
+    lines.push(`  预计收成：${round2(yieldKg)} kg ${label}${byproduct}（按当前肥力与养分）`);
+  } else {
+    const taken = round2(Math.max(0, plant.biomassKg - COLONY_INOCULUM_KG) * 0.6);
+    const label = RESOURCE_LABELS[spec.resource] ?? spec.resource;
+    const byproduct = spec.resource === 'biomass' ? '' : ` + ${taken} kg 生物质`;
+    lines.push(`  这一茬能收：${taken} kg ${label}${byproduct}（收走现有存量的 60%，留 ${COLONY_INOCULUM_KG} kg 接种）`);
   }
   return lines.join('\n');
 }

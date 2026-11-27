@@ -1,6 +1,7 @@
 /** 「协议」页签：12 条清单、叫醒、再创世。 */
 import type { WebUiPanel } from 'cortico/web/shared/client-panel.ts';
 import type { GenesisProtocolPanel, GenesisPanelState } from '../../panel-types.ts';
+import { oxygenLiters } from '../../units.ts';
 import { text } from '../i18n.ts';
 import { createShell } from '../shell.ts';
 import { errorText, field } from '../ui-kit.ts';
@@ -105,7 +106,7 @@ export const protocolPanel: WebUiPanel = {
             '',
             `${t.protoAwake} ${h.awake} · ${t.protoDormant} ${h.dormant} · ` +
               `${t.protoFood} ${h.food.toFixed(1)} kg · ${t.protoWater} ${h.water.toFixed(1)} L · ` +
-              `${t.protoOxygen} ${h.oxygen.toFixed(1)} kg · ${t.protoHours} ${Number.isFinite(h.hoursLeft) ? `${Math.floor(h.hoursLeft)} 母星时` : '—'}`,
+              `${t.protoOxygen} ${oxygenLiters(h.oxygen).toLocaleString('en-US')} L · ${t.protoHours} ${Number.isFinite(h.hoursLeft) ? `${Math.floor(h.hoursLeft)} 母星时` : '—'}`,
           ),
         );
       }

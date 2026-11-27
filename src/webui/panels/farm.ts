@@ -47,11 +47,23 @@ const panel: WebUiPanel = {
         }
         const payload = result as { text?: string };
         showMsg(payload?.text ?? String(result));
-        state = await ctx.invoke<GenesisPanelState>('state', []);
+        state = await ctx.invoke<GenesisPanelState>('state', siteKey ? [siteKey] : []);
         render();
       } catch (e) {
         showMsg(errorText(e), true);
       }
+    };
+
+    /** 换站点时只把这一站的作物取回来：站点种满上百株时，整份载荷会卡死页面。 */
+    const pickSite = async (key: string): Promise<void> => {
+      siteKey = key;
+      try {
+        state = await ctx.invoke<GenesisPanelState>('state', [key]);
+      } catch (e) {
+        showMsg(errorText(e), true);
+        return;
+      }
+      render();
     };
 
     const flora = () => state?.flora ?? null;
@@ -78,10 +90,7 @@ const panel: WebUiPanel = {
         const pick = ctx.ui.button(site.key, {
           size: 'sm',
           variant: active ? 'primary' : undefined,
-          onClick: () => {
-            siteKey = site.key;
-            render();
-          },
+          onClick: () => void pickSite(site.key),
         });
         const wet = site.wetness === null || site.wetness === undefined ? '—' : `${Math.round(site.wetness * 100)}%`;
         const fert = site.fertility === null || site.fertility === undefined ? '—' : `${Math.round(site.fertility * 100)}%`;
@@ -91,27 +100,55 @@ const panel: WebUiPanel = {
         );
         sitesCard.append(rowEl);
       }
+      for (const planter of f.planters ?? []) {
+        const rowEl = ctx.ui.h('div', 'gx-item');
+        const active = planter.key === siteKey;
+        const pick = ctx.ui.button(`种植盆 ${planter.key}`, {
+          size: 'sm',
+          variant: active ? 'primary' : undefined,
+          onClick: () => void pickSite(planter.key),
+        });
+        rowEl.append(
+          pick,
+          ctx.ui.h('span', 'gx-dim', `${planter.plants}/3 · ${planter.ripe > 0 ? `${planter.ripe} 熟 · ` : ''}${planter.powered ? '通电' : '断电'}`),
+        );
+        sitesCard.append(rowEl);
+      }
     };
 
     const renderCrops = (): void => {
       const f = flora();
       cropsCard.replaceChildren();
       if (!f) return;
-      cropsCard.append(head('作物'));
-      const crops = f.crops ?? [];
-      if (crops.length === 0) {
-        cropsCard.append(ctx.ui.h('div', 'gx-empty', '还没有作物：在种子区选一袋，种到站点或种植盆里。'));
+      if (!siteKey) {
+        cropsCard.append(head('作物'));
+        cropsCard.append(ctx.ui.h('div', 'gx-empty', '先在上面选一个站点（或一只种植盆），这里只列那一个地方的作物。'));
         return;
       }
-      for (const crop of crops.slice(0, 40)) {
+      // 只画选中的那一站：以前是全部站点混在一起、还截到 40 行，站点一多就整块画不出来。
+      const crops = (f.crops ?? []).filter((crop) => crop.site === siteKey);
+      const title = siteKey.startsWith('planter:') ? `作物 · 种植盆 ${siteKey.slice('planter:'.length)}` : `作物 · ${siteKey}`;
+      cropsCard.append(head(title));
+      if (crops.length === 0) {
+        cropsCard.append(ctx.ui.h('div', 'gx-empty', '这里还没有作物：在种子区选一袋，种到选中站点或种植盆里。'));
+        return;
+      }
+      const stageLabel = (stage: string): string =>
+        stage === 'ripe' ? '结实' : stage === 'vegetative' ? '生长' : stage === 'withering' ? '枯死' : '种子';
+      for (const crop of crops) {
         const rowEl = ctx.ui.h('div', 'gx-item');
-        const label = `${crop.name} ${crop.id} · ${crop.site}`;
-        rowEl.append(ctx.ui.h('span', crop.dead ? 'gx-bad' : 'gx-num', label), ctx.ui.h('span', 'gx-dim', `${crop.stage} ${Math.round(crop.progress * 100)}%`));
+        const label = `${crop.name} ${crop.id}`;
+        const health = crop.health < 30 ? 'gx-bad' : 'gx-dim';
+        rowEl.append(
+          ctx.ui.h('span', crop.dead ? 'gx-bad' : 'gx-num', label),
+          ctx.ui.h('span', 'gx-dim', `${stageLabel(crop.stage)} ${Math.round(crop.progress * 100)}%`),
+          ctx.ui.h('span', health, `健康 ${Math.round(crop.health)}`),
+        );
         const buttons: HTMLElement[] = [];
         if (crop.ripe) buttons.push(ctx.ui.button('收', { size: 'sm', onClick: () => void act('harvest', [crop.site, crop.id]) }));
         buttons.push(ctx.ui.button('详情', { size: 'sm', onClick: () => void act('inspect', [crop.id, crop.site]) }));
         if (!crop.dead) {
-          buttons.push(ctx.ui.button('留种', { size: 'sm', onClick: () => void act('breed', [crop.id, crop.site, 'self']) }));
+          buttons.push(ctx.ui.button('留种', { size: 'sm', onClick: () => void act('breed', [crop.id, crop.site]) }));
           buttons.push(ctx.ui.button('移栽', { size: 'sm', onClick: () => void act('transplant', [crop.id, crop.site]) }));
         }
         if (crop.dead || crop.health < 20) {
@@ -119,6 +156,9 @@ const panel: WebUiPanel = {
         }
         rowEl.append(...buttons);
         cropsCard.append(rowEl);
+      }
+      if (crops.length > 40) {
+        cropsCard.append(ctx.ui.h('div', 'gx-faint', `这一站 ${crops.length} 株/群，全部列出。多了就去模型那边用 genesis_crops 只看这一站。`));
       }
     };
 
@@ -224,8 +264,11 @@ const panel: WebUiPanel = {
       }
       empty.textContent = '';
       for (const card of [sitesCard, cropsCard, seedsCard, houseCard]) card.hidden = false;
-      if (!siteKey || !(state.flora?.sites ?? []).some((site) => site.key === siteKey)) {
-        siteKey = state.flora?.sites[0]?.key ?? '';
+      if (!siteKey || (state.flora?.sites ?? []).every((site) => site.key !== siteKey) && (state.flora?.planters ?? []).every((p) => p.key !== siteKey)) {
+        const sites = state.flora?.sites ?? [];
+        const planters = state.flora?.planters ?? [];
+        const busiest = sites.find((site) => site.plants > 0);
+        siteKey = busiest?.key ?? sites[0]?.key ?? planters[0]?.key ?? '';
       }
       renderSites();
       renderCrops();
@@ -235,6 +278,11 @@ const panel: WebUiPanel = {
 
     state = await ctx.invoke<GenesisPanelState>('state', []);
     render();
+    // 首屏那份是「全部站点」的作物；选中站点后只要这一站的，载荷小、画得快。
+    if (siteKey) {
+      state = await ctx.invoke<GenesisPanelState>('state', [siteKey]);
+      render();
+    }
   },
 };
 

@@ -27,7 +27,7 @@ export const PROTOCOL_TASKS: ProtocolTask[] = [
   { id: 'battery', chapter: 1, title: '修复【蓄电池】到 lv1' },
   { id: 'energy', chapter: 1, title: '把能量存到 100,000 kJ' },
   { id: 'habitat', chapter: 2, title: '建起第一座居所' },
-  { id: 'oxygen', chapter: 2, title: '备足 60 kg 氧气' },
+  { id: 'oxygen', chapter: 2, title: '备足 42,000 L 氧气（60 kg）' },
   { id: 'water', chapter: 2, title: '备足 100 L 饮用水' },
   { id: 'sites', chapter: 2, title: '两座站点都种满（各 100 株/群）' },
   { id: 'telescope', chapter: 3, title: '把【射电望远镜阵列】修到 lv3' },

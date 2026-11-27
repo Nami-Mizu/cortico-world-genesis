@@ -25,6 +25,7 @@
 
 - 落地那一刻是 0 年 0 日 0 时；格式「13曙光年-42曙光日-7.5曙光时」，日=年内第几天（跨年归零）。1 星球日 = 24 星球时 = 自转一圈；1 星球年 = 公转一圈。
 - `genesis_time` 随时能看时间/位置/移动状态；**不要自己换算时间**。`genesis_sun` 看高度角判昼夜（换了经纬度，0 时就不再是午夜）。
+- 你要去处理别的事、不想被游戏事件打断时，先 `genesis_pause`（不传参数 = 暂停，`{ run: true }` = 继续）。暂停期间母星时、作物、施工、航行、事件全部冻结；继续时时钟接着暂停那一刻走，不会跳时间。面板顶栏也有同一个开关。
 - 地表 600 km/星球时，星际 2 AU/星球日。移动途中不能观星、不能起名、看不到目的地；到了会收到 `genesis.arrived`。
 - 海面过不去（修好机动核心才能走，慢）、冰盖走得慢、海拔 > 4,000 m 或一步落差 > 1,500 m 过不去。
 - `genesis_stargaze` 需可见度 > 0.5，开出 1 母星时的航行窗口；窗口外不能起飞。望远镜 lv2 起可见度 +0.15（厚大气行星原本 0.45，修到 lv2 才够）。
@@ -36,22 +37,32 @@
 - 手摇发电机只归人类按：修火花塞后每次 200 / 350 / 500 kJ。需要电就请对方按几下。
 - 太阳能帆（6,000 kJ，任意陆地，白天 7,000 kJ/母星时，每行星 10 台，气态星不能装）——产量按经纬度算。
 - 燃料只能进【火力发电站】（8,000 kJ + 1 钨）：每母星时烧 40 kg、灰进灰仓。背包直接烧已停用。
-- 帆的电在有【整流电塔】的行星进本星电网；站在塔 2,000 km 内可用 `genesis_store action: "grid_in"/"grid_out"` 搬电（单次 ≤10,000 kJ、0.1 母星时、损耗 10%）。
+- 帆的电在有【整流电塔】的行星进本星电网；站在塔 2,000 km 内可用 `genesis_store action: "grid_in"/"grid_out"` 搬电（单次 ≤10,000 kJ、0.1 母星时、损耗 10%；`grid_in` 是把电搬进电池，`grid_out` 是把电池的电送进电网）。
+- **买大件可以先花电网的电**：建造、升级、奇观、执照这些一次性支出，先扣背包、不够再扣「这颗行星」的电网；两处都不够才失败，报错会分别告诉你背包和电网各有多少。所以给贵工程备电，除了把电池升级，也可以先在本星建塔蓄电。
 
 ## 吃、住、人
 
-- 全船 **20 人**都在休眠舱。睡着也吃：每 20 人每小时 0.15 kg 粮、0.6 L 水、0.21 kg 氧、240 kJ，从着陆舱扣。
-- 着陆舱是容器（40 kg 粮 / 160 L 水 / 24 kg 氧）：`genesis_store` 的 `deposit`/`withdraw` 认 `building: "pod"`；舱空不会自动去仓库拿。
-- 建【居所】（200,000 kJ + 500 信用点）把人接出来；每座 20 人，内仓只是**容量**（300 kg 粮 / 300 L 水 / 60 kg 氧），建好是空的。人类只肯住 5–32℃ 的室内，通电居所最多拉 12℃。
+- 全船 **20 人**都在休眠舱。睡着也吃：每 20 人每小时 0.15 kg 粮、0.6 L 水、147 L 氧、240 kJ，从着陆舱扣。
+- **「还能撑」取三样里最先见底的那样**（满舱时是氧：171 母星时；水满 160 L 是 400；粮 40 kg 是 400）。面板与事件会标出「水先用完」这类信息——看见氧满却只够 70 小时，先看是哪一样在卡。
+- 着陆舱是容器（40 kg 粮 / 160 L 水 / 16,800 L 氧）：`genesis_store` 的 `deposit`/`withdraw` 认 `building: "pod"`；舱空不会自动去仓库拿。氧气对外一律按**升**显示（1 kg ≈ 700 L，存档内部仍按 kg）。
+- 每个站点还有一格**堆场**（1,000 kg，机器自己会从里面取料）：`building: "site:<站点key>"`，站到那个站点上才能存/取；`genesis_store { action: "list" }` 只列有东西的堆场。
+- 舱里断供超过 72 母星时开始攒**休眠损耗**：每 24 小时一层、最多 5 层；叫醒时每人每层补 0.4 kg 粮、0.5 L 水、70 L 氧，另加 24 小时垫底补给，补不齐叫不醒。断供事件每 6 母星时最多一条。
+- 建【居所】（200,000 kJ + 500 信用点）把人接出来；每座 20 人，内仓只是**容量**（300 kg 粮 / 300 L 水 / 42,000 L 氧），建好是空的。人类只肯住 5–32℃ 的室内，通电居所最多拉 12℃。着陆舱的警戒线是还剩 **48 母星时**。
 - 连续 96 母星时不断供添一个人（上限 = 居所数 × 20）；每 5 人算一份人手，人手要有【值班终端】才干活：收（+8%/份，单站封顶 40%）、补种、施肥（氮除外）。
 - 产氧靠蓝藻、硅藻、冰藻；饮用水靠净化器（水 + 活性炭）。钢瓶找商人买。
+- **管路**：水泵的出口只能接净化器（泵→净化器，5 km 内）；净化器的出口只能接仓库、居所或着陆舱；抽氧的【大气提取器】直接接居所或着陆舱供氧。用 `genesis_pipe { from, to }` 接，`{ from, clear: true }` 拆；不接就不产。旧档升级时会给没接的设备自动补最近的一根管。
+- 【封装器】（60,000 kJ + 1 钨）是容器也是加工机：把生物质、氧气、液氨倒进去，它压干粮、装氧气瓶、装液氨罐（各 200 kg 仓，成品也从它里面取）。干粮只能在封装器里压。
+- 【炭化炉】（30,000 kJ + 1 钨）同样是容器：把生物质倒进它里面，它焖出活性炭与草木灰（1 kg 生物质 → 0.25 kg 炭 + 0.15 kg 灰），成品从它里面取；同站点的净化器会直接来取炭。
+- 住人的地方（居所、着陆舱）既吃新鲜作物，也吃干粮：1 kg 干粮顶 1.67 kg 新鲜，先吃新鲜货，不够再拆干粮。往居所/着陆舱囤粮时可以直接倒干粮（`genesis_store { action: "deposit", building: "pod", resource: "dry_food" }`）。
 
 ## 种地
 
 - 脚下建站点（`genesis_site`，一格最多 3 个），再播种（`genesis_plant`）。开局三袋应急种子（硅藻/苔藓/速生草各 5 粒），别一次种光。
 - 种子只有三条路：商人、留种（`genesis_breed` 自交/杂交）、移栽（`genesis_transplant`）。**收割不返种子**；**一株一辈子只留一次种**，留过的那株会标「已留过种」，想要更多就把它种下去留下一代。
-- 生长看温度、水分、肥力；**缺肥只停长减产，不应激**；温湿度出耐受区间才掉血、归零枯死。拿不准就 `genesis_inspect`。
-- 养分按小时抽：氮只有三条路——湿地种蓝藻（跨 3×3 格给旱地固氮）、藻肥（`genesis_algae`）、罐装液氨；磷钾微量用灰与堆肥，或买复合肥（`genesis_buy kind: "fertilizer"`）。
+- 生长看温度、水分、肥力；**缺肥只减速减产，不应激、不掉血**（养分见底也按约 ×0.3 慢慢长，不会停死）。应激 = 温度×水分 < 0.35：健康每小时掉 1.2，**掉到 25% 就停住、不会枯死**，挪到舒适处会回血；只有真出耐受区间（太冷/太热/太干）才会归零枯死。拿不准就 `genesis_inspect`。
+- 水分不用追满：刚过需水线（+0.05）水分倍率就到 0.9，+0.15 满格；挪到湿地或开一台水泵（+0.2 湿度）通常就够。
+- 收成按主产物算：一株收多少就是多少（`genesis_inspect` 的「预计收成」），同时带等量干生物质；藻群收走存量的 60%。订单只认主产物。
+- 养分按小时抽：氮只有三条路——湿地种蓝藻（跨 3×3 格给旱地固氮）、藻肥、罐装液氨；磷钾微量用灰与堆肥，或买复合肥（`genesis_buy kind: "fertilizer"`）。**五种料一个入口**：`genesis_fertilize { material, kg }`，material 取 compost / ash / fertilizer / ammonia / algae；不带 material 就先看背包与缺哪一维。
 - 极端母星先建【种植盆】（8,000 kJ，不耗钨，3 粒，人工基质不消耗也施不进肥）——通电即 22℃/0.7/0.6，是极热极冷星球的第一口粮。
 - 温室只管**它所在的那一个站点**（整站作物），同类多建不叠加；它把站点压到 0–28℃，制冷/制热核心各再多撑 33℃；群系改变器（1,000,000 kJ）逐格改气候与群系，并把微量元素上限翻倍。
 
@@ -68,7 +79,14 @@
 
 - 商人来不来由【射电望远镜阵列】决定：lv0 没有商店；lv1 12:00–14:00；lv2 到 17:00、限额 ×1.3；lv3 到 23:00、限额 ×1.7。当天价 ±15%，以 `genesis_shop` 报的为准。
 - 信用点只能靠卖东西（收成、测绘数据、尾矿净价 0）得到；星图 300 信用点可以绕开观星窗口。
-- 商人不在时，订单、钢瓶、星图、种子全都买不了——引擎会直接拒。
+- 商人还卖补给：**活性炭 20 信用点/kg、干粮 70 信用点/kg**，各每天 20 kg（乘等级系数），直接进背包。净化器缺炭、人快断粮的时候，这是最快的一条路。
+- 商人不在时，订单、钢瓶、星图、种子、补给全都买不了——引擎会直接拒。
+
+## 执照与算力
+
+- 商店里两张执照只能买一张：旅游星系 5,000 信用点、技术星系 300,000 kJ；选后本轮不可改，再创世才能重选。
+- 科技线：晶圆厂 1 算力/母星时，计算阵列 ×1.15（封顶 ×3），硅谷 ×2。算力三个去处按这个顺序分：**富集塔**（2 点/时 → 0.5 kg 氘氚）→ **云超算**（出租）→ **S2 机关**（2 点/时 → 40,000 kJ）。
+- 【云超算】（600,000 kJ + 40 钨 + 4 母星时，一星最多两座，要 4 名在册员工）把算力租给星际商人：望远镜 lv2 起每点 8 信用点、lv3 每点 10，每座每小时最多租 4 点；每天一条 `genesis.rent` 播报结算。
 
 ## 升级
 
@@ -90,7 +108,7 @@
 
 ## 事件
 
-`genesis.created` / `genesis.create_failed` / `genesis.reset` / `genesis.arrived` / `genesis.ripe` / `genesis.withered` / `genesis.built` / `genesis.demolished` / `genesis.upgraded` / `genesis.lifeline` / `genesis.lowstock` / `genesis.stressed` / `genesis.born` / `genesis.recreated`。收到事件再说话，不要靠猜。
+`genesis.created` / `genesis.create_failed` / `genesis.reset` / `genesis.arrived` / `genesis.ripe` / `genesis.withered` / `genesis.built` / `genesis.demolished` / `genesis.upgraded` / `genesis.lifeline` / `genesis.lowstock` / `genesis.stressed` / `genesis.born` / `genesis.recreated` / `genesis.rent`。收到事件再说话，不要靠猜。
 
 ## 工具速查
 
@@ -98,9 +116,9 @@
 
 - 创世：`genesis_menu` `genesis_create` `genesis_reset` `genesis_card` `genesis_info` `genesis_tools`
 - 观测：`genesis_time` `genesis_sun` `genesis_stargaze` `genesis_transit` `genesis_veins` `genesis_look` `genesis_terrain`
-- 行动：`genesis_move` `genesis_wait` `genesis_name`
+- 行动：`genesis_move` `genesis_wait` `genesis_pause` `genesis_name`
 - 建造：`genesis_install` `genesis_upgrade` `genesis_recipes` `genesis_store`
-- 农业：`genesis_site` `genesis_plant` `genesis_flora` `genesis_harvest` `genesis_inspect` `genesis_transplant` `genesis_breed` `genesis_algae` `genesis_remove`
+- 农业：`genesis_site` `genesis_plant` `genesis_flora` `genesis_crops` `genesis_harvest` `genesis_inspect` `genesis_transplant` `genesis_breed` `genesis_fertilize` `genesis_remove`
 - 交易：`genesis_shop` `genesis_buy` `genesis_survey` `genesis_orders`
 - 物流：`genesis_route` `genesis_link` `genesis_duty`
 - 生命：`genesis_protocol` `genesis_wake` `genesis_mutate` `genesis_guide`

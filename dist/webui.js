@@ -549,6 +549,12 @@ var TOKENS = `
 .gx-msg.gx-ok { border-left-color: var(--gx-accent); color: var(--gx-ink); }
 .gx-msg.gx-bad { border-left-color: var(--gx-bad); color: var(--gx-bad); }
 
+/* \u4E8B\u4EF6\u5410\u53F8\uFF1A\u53F3\u4E0B\u89D2\u6ED1\u8FDB\u6765\uFF0C6 \u79D2\u540E\u81EA\u5DF1\u8D70\u3002 */
+.gx-toasts { position: fixed; right: 16px; bottom: 16px; display: flex; flex-direction: column; gap: 8px; z-index: 60; pointer-events: none; }
+.gx-toast { max-width: 320px; padding: 8px 12px; border-radius: 6px; background: rgba(9, 14, 12, 0.94); border-left: 3px solid var(--gx-accent); box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45); font-size: 12px; line-height: 1.45; color: var(--gx-ink); animation: gx-toast-in 0.18s ease-out; }
+.gx-toast.gx-bad { border-left-color: var(--gx-bad); color: var(--gx-bad); }
+@keyframes gx-toast-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+
 /* \u7A84\u5C4F\uFF1A\u5361\u7247\u53E0\u6210\u4E00\u5217\uFF0C\u9876\u680F\u5141\u8BB8\u6362\u884C\uFF0C\u6570\u5B57\u4E0D\u6324\u5728\u4E00\u8D77\u3002 */
 @media (max-width: 760px) {
   .gx-body { grid-template-columns: 1fr; }
@@ -597,6 +603,14 @@ function createShell(ctx, opts) {
   root.append(topbar, body);
   sheet.body.append(root);
   ctx.root.append(sheet.el);
+  const toasts = ctx.ui.h("div", "gx-toasts");
+  root.append(toasts);
+  let lastToastId = -1;
+  const showToast = (text2, bad = false) => {
+    const item = ctx.ui.h("div", bad ? "gx-toast gx-bad" : "gx-toast", text2);
+    toasts.append(item);
+    window.setTimeout(() => item.remove(), 6e3);
+  };
   const clock = ctx.ui.h("span", "gx-num");
   const where = ctx.ui.h("span", "gx-dim");
   const energy = ctx.ui.h("span", "gx-num");
@@ -627,7 +641,27 @@ function createShell(ctx, opts) {
     void ctx.refresh();
   };
   speedWrap.append(speedInput, speedLabel);
-  topbar.append(clock, where, ctx.ui.h("span", "gx-spacer"), speedWrap, energy, energyBar, tungsten, credits, ship, charter);
+  let pausedNow = false;
+  const pauseBtn = ctx.ui.button("\u6682\u505C", { size: "sm" });
+  const paintPause = (paused) => {
+    pausedNow = paused;
+    pauseBtn.textContent = paused ? "\u7EE7\u7EED" : "\u6682\u505C";
+    pauseBtn.style.color = paused ? "var(--gx-warn)" : "";
+    clock.className = paused ? "gx-num gx-warn" : "gx-num";
+    clock.title = paused ? "\u65F6\u95F4\u5DF2\u6682\u505C \u2014\u2014 \u70B9\u300C\u7EE7\u7EED\u300D\u6062\u590D" : "";
+  };
+  pauseBtn.onclick = async () => {
+    try {
+      const result = await ctx.invoke("pause", [!pausedNow]);
+      paintPause(!pausedNow);
+      const said = result?.text;
+      if (said) ctx.ui.toast(said, "ok");
+    } catch (e) {
+      ctx.ui.toast(e instanceof Error ? e.message : String(e), "bad");
+    }
+    void ctx.refresh();
+  };
+  topbar.append(clock, where, ctx.ui.h("span", "gx-spacer"), speedWrap, pauseBtn, energy, energyBar, tungsten, credits, ship, charter);
   return {
     root,
     body,
@@ -648,9 +682,11 @@ function createShell(ctx, opts) {
         speedLabel.textContent = minutes === void 0 ? `\xD7${info.speed}` : `\xD7${info.speed} \xB7 ${minutes < 1 ? minutes.toFixed(2) : Math.round(minutes)} \u5206/\u65F6`;
       }
       if (info.credits !== void 0) credits.textContent = `\u{1F4B3} ${num(info.credits)}`;
+      if (info.paused !== void 0) paintPause(info.paused);
     },
     update(state) {
       if (!state || state.locked) {
+        paintPause(false);
         clock.textContent = "\u672A\u521B\u4E16";
         where.textContent = "";
         energy.textContent = "";
@@ -665,6 +701,7 @@ function createShell(ctx, opts) {
       where.textContent = state.game?.where ?? "";
       const power = state.power;
       if (power) {
+        paintPause(Boolean(power.paused));
         const ratio = power.capacityKj > 0 ? power.energyKj / power.capacityKj : 0;
         energy.textContent = `\u26A1 ${num(power.energyKj)} / ${num(power.capacityKj)} kJ`;
         energy.className = ratio < 0.1 ? "gx-num gx-bad" : ratio < 0.25 ? "gx-num gx-warn" : "gx-num";
@@ -693,6 +730,15 @@ function createShell(ctx, opts) {
         tungsten.textContent = "";
         credits.textContent = "";
         ship.textContent = "";
+      }
+      const events = state.recentEvents ?? [];
+      const newest = events.length > 0 ? events[events.length - 1].id : lastToastId;
+      if (lastToastId < 0) {
+        lastToastId = newest;
+      } else {
+        const fresh = events.filter((event) => event.id > lastToastId).slice(-3);
+        for (const event of fresh) showToast(event.text, /断供|罢工|死|失败|塌|漏/.test(event.text));
+        if (newest > lastToastId) lastToastId = newest;
       }
       const c = state.power?.charter;
       if (c?.charter === "tourism") {
@@ -1077,6 +1123,8 @@ var panel2 = {
     });
     const lookButton = ctx.ui.button(t.lookHere, { size: "sm", onClick: () => void run("look", []) });
     const waitButton = ctx.ui.button("\u7B49 1 \u65F6", { size: "sm", onClick: () => void run("wait", [{ until: "hours", hours: 1 }], true) });
+    const waitSixButton = ctx.ui.button("\u7B49 6 \u65F6", { size: "sm", onClick: () => void run("wait", [{ until: "hours", hours: 6 }], true) });
+    const waitDayButton = ctx.ui.button("\u7B49 1 \u65E5", { size: "sm", onClick: () => void run("wait", [{ until: "hours", hours: 24 }], true) });
     const noonButton = ctx.ui.button("\u7B49\u5230\u4E2D\u5348", { size: "sm", onClick: () => void run("wait", [{ until: "noon" }], true) });
     const veinsButton = ctx.ui.button("\u63A2\u77FF\u8109", { size: "sm", onClick: () => void run("veins", []) });
     const surveyButton = ctx.ui.button("\u6D4B\u7ED8\u4E00\u5708", { size: "sm", onClick: () => void run("survey", [], true) });
@@ -1084,7 +1132,7 @@ var panel2 = {
     const travel = ctx.ui.h("div", "gx-row");
     travel.append(ctx.ui.h("span", "gx-k", "\u53BB\u54EA"), latInput, lonInput, goButton, hereButton);
     const quick = ctx.ui.h("div", "gx-row");
-    quick.append(lookButton, waitButton, noonButton, veinsButton, surveyButton, stargazeButton);
+    quick.append(lookButton, waitButton, waitSixButton, waitDayButton, noonButton, veinsButton, surveyButton, stargazeButton);
     cardAct.append(travel, quick);
     const load = async () => {
       state = await ctx.invoke("state", []);
@@ -1132,11 +1180,21 @@ var panel3 = {
         }
         const payload = result;
         showMsg(payload?.text ?? String(result));
-        state = await ctx.invoke("state", []);
+        state = await ctx.invoke("state", siteKey ? [siteKey] : []);
         render();
       } catch (e) {
         showMsg(errorText(e), true);
       }
+    };
+    const pickSite = async (key) => {
+      siteKey = key;
+      try {
+        state = await ctx.invoke("state", [key]);
+      } catch (e) {
+        showMsg(errorText(e), true);
+        return;
+      }
+      render();
     };
     const flora = () => state?.flora ?? null;
     const head = (title, ...extra) => {
@@ -1160,10 +1218,7 @@ var panel3 = {
         const pick = ctx.ui.button(site.key, {
           size: "sm",
           variant: active ? "primary" : void 0,
-          onClick: () => {
-            siteKey = site.key;
-            render();
-          }
+          onClick: () => void pickSite(site.key)
         });
         const wet = site.wetness === null || site.wetness === void 0 ? "\u2014" : `${Math.round(site.wetness * 100)}%`;
         const fert = site.fertility === null || site.fertility === void 0 ? "\u2014" : `${Math.round(site.fertility * 100)}%`;
@@ -1173,26 +1228,52 @@ var panel3 = {
         );
         sitesCard.append(rowEl);
       }
+      for (const planter of f.planters ?? []) {
+        const rowEl = ctx.ui.h("div", "gx-item");
+        const active = planter.key === siteKey;
+        const pick = ctx.ui.button(`\u79CD\u690D\u76C6 ${planter.key}`, {
+          size: "sm",
+          variant: active ? "primary" : void 0,
+          onClick: () => void pickSite(planter.key)
+        });
+        rowEl.append(
+          pick,
+          ctx.ui.h("span", "gx-dim", `${planter.plants}/3 \xB7 ${planter.ripe > 0 ? `${planter.ripe} \u719F \xB7 ` : ""}${planter.powered ? "\u901A\u7535" : "\u65AD\u7535"}`)
+        );
+        sitesCard.append(rowEl);
+      }
     };
     const renderCrops = () => {
       const f = flora();
       cropsCard.replaceChildren();
       if (!f) return;
-      cropsCard.append(head("\u4F5C\u7269"));
-      const crops = f.crops ?? [];
-      if (crops.length === 0) {
-        cropsCard.append(ctx.ui.h("div", "gx-empty", "\u8FD8\u6CA1\u6709\u4F5C\u7269\uFF1A\u5728\u79CD\u5B50\u533A\u9009\u4E00\u888B\uFF0C\u79CD\u5230\u7AD9\u70B9\u6216\u79CD\u690D\u76C6\u91CC\u3002"));
+      if (!siteKey) {
+        cropsCard.append(head("\u4F5C\u7269"));
+        cropsCard.append(ctx.ui.h("div", "gx-empty", "\u5148\u5728\u4E0A\u9762\u9009\u4E00\u4E2A\u7AD9\u70B9\uFF08\u6216\u4E00\u53EA\u79CD\u690D\u76C6\uFF09\uFF0C\u8FD9\u91CC\u53EA\u5217\u90A3\u4E00\u4E2A\u5730\u65B9\u7684\u4F5C\u7269\u3002"));
         return;
       }
-      for (const crop of crops.slice(0, 40)) {
+      const crops = (f.crops ?? []).filter((crop) => crop.site === siteKey);
+      const title = siteKey.startsWith("planter:") ? `\u4F5C\u7269 \xB7 \u79CD\u690D\u76C6 ${siteKey.slice("planter:".length)}` : `\u4F5C\u7269 \xB7 ${siteKey}`;
+      cropsCard.append(head(title));
+      if (crops.length === 0) {
+        cropsCard.append(ctx.ui.h("div", "gx-empty", "\u8FD9\u91CC\u8FD8\u6CA1\u6709\u4F5C\u7269\uFF1A\u5728\u79CD\u5B50\u533A\u9009\u4E00\u888B\uFF0C\u79CD\u5230\u9009\u4E2D\u7AD9\u70B9\u6216\u79CD\u690D\u76C6\u91CC\u3002"));
+        return;
+      }
+      const stageLabel = (stage) => stage === "ripe" ? "\u7ED3\u5B9E" : stage === "vegetative" ? "\u751F\u957F" : stage === "withering" ? "\u67AF\u6B7B" : "\u79CD\u5B50";
+      for (const crop of crops) {
         const rowEl = ctx.ui.h("div", "gx-item");
-        const label = `${crop.name} ${crop.id} \xB7 ${crop.site}`;
-        rowEl.append(ctx.ui.h("span", crop.dead ? "gx-bad" : "gx-num", label), ctx.ui.h("span", "gx-dim", `${crop.stage} ${Math.round(crop.progress * 100)}%`));
+        const label = `${crop.name} ${crop.id}`;
+        const health = crop.health < 30 ? "gx-bad" : "gx-dim";
+        rowEl.append(
+          ctx.ui.h("span", crop.dead ? "gx-bad" : "gx-num", label),
+          ctx.ui.h("span", "gx-dim", `${stageLabel(crop.stage)} ${Math.round(crop.progress * 100)}%`),
+          ctx.ui.h("span", health, `\u5065\u5EB7 ${Math.round(crop.health)}`)
+        );
         const buttons = [];
         if (crop.ripe) buttons.push(ctx.ui.button("\u6536", { size: "sm", onClick: () => void act("harvest", [crop.site, crop.id]) }));
         buttons.push(ctx.ui.button("\u8BE6\u60C5", { size: "sm", onClick: () => void act("inspect", [crop.id, crop.site]) }));
         if (!crop.dead) {
-          buttons.push(ctx.ui.button("\u7559\u79CD", { size: "sm", onClick: () => void act("breed", [crop.id, crop.site, "self"]) }));
+          buttons.push(ctx.ui.button("\u7559\u79CD", { size: "sm", onClick: () => void act("breed", [crop.id, crop.site]) }));
           buttons.push(ctx.ui.button("\u79FB\u683D", { size: "sm", onClick: () => void act("transplant", [crop.id, crop.site]) }));
         }
         if (crop.dead || crop.health < 20) {
@@ -1200,6 +1281,9 @@ var panel3 = {
         }
         rowEl.append(...buttons);
         cropsCard.append(rowEl);
+      }
+      if (crops.length > 40) {
+        cropsCard.append(ctx.ui.h("div", "gx-faint", `\u8FD9\u4E00\u7AD9 ${crops.length} \u682A/\u7FA4\uFF0C\u5168\u90E8\u5217\u51FA\u3002\u591A\u4E86\u5C31\u53BB\u6A21\u578B\u90A3\u8FB9\u7528 genesis_crops \u53EA\u770B\u8FD9\u4E00\u7AD9\u3002`));
       }
     };
     const renderSeeds = () => {
@@ -1301,8 +1385,11 @@ var panel3 = {
       }
       empty.textContent = "";
       for (const card2 of [sitesCard, cropsCard, seedsCard, houseCard]) card2.hidden = false;
-      if (!siteKey || !(state.flora?.sites ?? []).some((site) => site.key === siteKey)) {
-        siteKey = state.flora?.sites[0]?.key ?? "";
+      if (!siteKey || (state.flora?.sites ?? []).every((site) => site.key !== siteKey) && (state.flora?.planters ?? []).every((p) => p.key !== siteKey)) {
+        const sites = state.flora?.sites ?? [];
+        const planters = state.flora?.planters ?? [];
+        const busiest = sites.find((site) => site.plants > 0);
+        siteKey = busiest?.key ?? sites[0]?.key ?? planters[0]?.key ?? "";
       }
       renderSites();
       renderCrops();
@@ -1311,9 +1398,19 @@ var panel3 = {
     };
     state = await ctx.invoke("state", []);
     render();
+    if (siteKey) {
+      state = await ctx.invoke("state", [siteKey]);
+      render();
+    }
   }
 };
 var farm_default = panel3;
+
+// src/webui/grid-tap.ts
+var GRID_TAP_BUTTONS = [
+  { label: "\u5B58\u8FDB\u7535\u7F51", action: "grid_out" },
+  { label: "\u4ECE\u7535\u7F51\u53D6", action: "grid_in" }
+];
 
 // src/webui/panels/industry.ts
 function num4(value, digits = 0) {
@@ -1364,6 +1461,7 @@ var KINDS = [
   ["compute_array", "\u8BA1\u7B97\u9635\u5217\uFF08\u79D1\u6280\uFF09"],
   ["heavy_water", "\u91CD\u6C34\u63D0\u53D6\u5668\uFF08\u79D1\u6280\uFF09"],
   ["enrichment", "\u5BCC\u96C6\u5854\uFF08\u79D1\u6280\uFF09"],
+  ["cloud_cluster", "\u4E91\u8D85\u7B97\uFF08\u79D1\u6280\uFF09"],
   ["", "\u5B89\u88C5\u4EF6\uFF08\u4E0D\u8FDB\u65BD\u5DE5\u961F\u5217\uFF0C\u88C5\u5B8C\u7ACB\u5373\u53EF\u7528\uFF09"],
   ["sail", "\u592A\u9633\u80FD\u5E06"],
   ["monitor", "\u73AF\u5883\u76D1\u6D4B\u5668"],
@@ -1391,8 +1489,9 @@ var panel4 = {
     const buildCard = ctx.ui.h("div", "gx-card");
     const listCard = ctx.ui.h("div", "gx-card");
     const travelCard = ctx.ui.h("div", "gx-card");
+    const rentCard = ctx.ui.h("div", "gx-card");
     const wonderCard = ctx.ui.h("div", "gx-card");
-    shell.body.append(empty, msg, powerCard, buildCard, listCard, travelCard, wonderCard);
+    shell.body.append(empty, msg, powerCard, buildCard, listCard, travelCard, rentCard, wonderCard);
     const showMsg = (value, bad = false) => {
       msg.textContent = value;
       msg.className = bad ? "gx-msg gx-bad" : "gx-msg gx-ok";
@@ -1440,18 +1539,16 @@ var panel4 = {
         const kjInput = ctx.ui.input({ type: "number", value: "10000" });
         kjInput.min = "100";
         kjInput.style.width = "90px";
-        const gridIn = ctx.ui.button("\u5B58\u8FDB\u7535\u7F51", {
-          size: "sm",
-          onClick: () => void act("storeDo", [{ action: "grid_in", kj: Number(kjInput.value) || 1e4 }])
-        });
-        const gridOut = ctx.ui.button("\u4ECE\u7535\u7F51\u53D6", {
-          size: "sm",
-          onClick: () => void act("storeDo", [{ action: "grid_out", kj: Number(kjInput.value) || 1e4 }])
-        });
-        gridIn.disabled = !power.grid.hasTower || !power.grid.reachable;
-        gridOut.disabled = gridIn.disabled;
+        const gridButtons = GRID_TAP_BUTTONS.map(
+          ({ label, action }) => ctx.ui.button(label, {
+            size: "sm",
+            onClick: () => void act("storeDo", [{ action, kj: Number(kjInput.value) || 1e4 }])
+          })
+        );
+        const cannotTap = !power.grid.hasTower || !power.grid.reachable;
+        for (const button of gridButtons) button.disabled = cannotTap;
         const gridRow = ctx.ui.h("div", "gx-row");
-        gridRow.append(kjInput, gridIn, gridOut);
+        gridRow.append(kjInput, ...gridButtons);
         powerCard.append(ctx.ui.h("div", "gx-row", "\u7535\u7F51\u642C\u7535\uFF08\u4E00\u6B21\u6700\u591A 10,000 kJ\uFF09"), gridRow);
       }
     };
@@ -1503,6 +1600,30 @@ var panel4 = {
       }
       travelCard.append(list, ctx.ui.h("div", "gx-faint", "\u8981\u5148\u628A\u3010\u673A\u52A8\u6838\u5FC3\u3011\u4FEE\u597D\u3001\u5E76\u4E14\u770B\u5F97\u89C1\uFF08\u89C2\u661F\uFF09\u6216\u8005\u624B\u91CC\u6709\u661F\u56FE\u3002"));
     };
+    const renderRent = () => {
+      const charter = state?.power?.charter;
+      if (!charter || charter.charter !== "tech") {
+        rentCard.hidden = true;
+        return;
+      }
+      rentCard.hidden = false;
+      rentCard.replaceChildren(head("\u7B97\u529B\u51FA\u79DF"));
+      const clouds = charter.clouds ?? 0;
+      const rate = charter.rentRate ?? 0;
+      rentCard.append(
+        ctx.ui.h("div", "gx-row", `\u4E91\u8D85\u7B97 ${clouds} \u5EA7 \xB7 ${rate > 0 ? `${rate} \u4FE1\u7528\u70B9/\u70B9\u7B97\u529B` : "\u8FD8\u6CA1\u6709\u661F\u9645\u4FE1\u9053\uFF08\u671B\u8FDC\u955C\u8981 lv2\uFF09"}`)
+      );
+      rentCard.append(
+        ctx.ui.h(
+          "div",
+          "gx-faint",
+          `\u4ECA\u65E5\u5DF2\u79DF ${num4(charter.rentedToday ?? 0, 1)} \u70B9 \xB7 \u4ECA\u65E5\u6536\u6B3E ${num4(charter.rentCreditsToday ?? 0)} \u4FE1\u7528\u70B9 \xB7 \u7D2F\u8BA1 ${num4(charter.rentCreditsTotal ?? 0)}`
+        )
+      );
+      rentCard.append(
+        ctx.ui.h("div", "gx-faint", "\u6BCF\u5EA7\u6BCF\u5C0F\u65F6\u6700\u591A 4 \u70B9\uFF0C\u8981 4 \u540D\u5728\u518C\u5458\u5DE5\u770B\u7740\uFF1B\u7B97\u529B\u5148\u4F9B\u5BCC\u96C6\u5854\uFF0C\u518D\u51FA\u79DF\uFF0C\u5269\u4E0B\u7684\u624D\u7ED9 S2 \u673A\u5173\u3002")
+      );
+    };
     const renderWonders = () => {
       wonderCard.replaceChildren(head("\u5947\u89C2"));
       const charter = state?.power?.charter;
@@ -1525,15 +1646,16 @@ var panel4 = {
       shell.update(state);
       if (!state || state.locked) {
         empty.textContent = emptyText(state);
-        for (const card2 of [powerCard, buildCard, listCard, travelCard, wonderCard]) card2.hidden = true;
+        for (const card2 of [powerCard, buildCard, listCard, travelCard, rentCard, wonderCard]) card2.hidden = true;
         return;
       }
       empty.textContent = "";
-      for (const card2 of [powerCard, buildCard, listCard, travelCard, wonderCard]) card2.hidden = false;
+      for (const card2 of [powerCard, buildCard, listCard, travelCard, rentCard, wonderCard]) card2.hidden = false;
       renderPower();
       renderBuild();
       renderList();
       renderTravel();
+      renderRent();
       renderWonders();
     };
     state = await ctx.invoke("state", []);
@@ -1541,6 +1663,13 @@ var panel4 = {
   }
 };
 var industry_default = panel4;
+
+// src/units.ts
+var O2_LITERS_PER_KG = 700;
+function oxygenLiters(kg) {
+  return Math.round(kg * O2_LITERS_PER_KG);
+}
+var POD_LIMIT_LABELS = { food: "\u53E3\u7CAE", water: "\u6C34", oxygen: "\u6C27\u6C14" };
 
 // src/webui/panels/life.ts
 function num5(value, digits = 0) {
@@ -1603,8 +1732,23 @@ var panel5 = {
       );
       const ship = state.power?.ship;
       if (ship && ship.sleepers > 0) {
-        const hours = ship.hoursLeft === null ? "\u2014" : `${num5(ship.hoursLeft)} \u6BCD\u661F\u65F6`;
-        peopleCard.append(ctx.ui.h("div", "gx-faint", `\u8231\u91CC\uFF1A\u7CAE ${num5(ship.food, 1)} kg \xB7 \u6C34 ${num5(ship.water)} L \xB7 \u6C27 ${num5(ship.oxygen, 1)} kg \xB7 \u8FD8\u80FD\u6491 ${hours}`));
+        const hours = ship.hoursLeft === null ? "\u2014" : `${num5(ship.hoursLeft)} \u6BCD\u661F\u65F6${ship.limiting ? `\uFF08${POD_LIMIT_LABELS[ship.limiting]}\u5148\u7528\u5B8C\uFF09` : ""}`;
+        const dry = ship.dryFood && ship.dryFood > 0 ? `\uFF08\u5176\u4E2D\u5E72\u7CAE ${num5(ship.dryFood, 1)} kg\uFF09` : "";
+        peopleCard.append(ctx.ui.h("div", "gx-faint", `\u8231\u91CC\uFF1A\u7CAE ${num5(ship.food, 1)} kg${dry} \xB7 \u6C34 ${num5(ship.water)} L \xB7 \u6C27 ${num5(oxygenLiters(ship.oxygen))} L \xB7 \u8FD8\u80FD\u6491 ${hours}\uFF08\u8B66\u6212\u7EBF ${num5(ship.warnHours ?? 48)} \u6BCD\u661F\u65F6\uFF09`));
+        const layers = ship.debtLayers ?? 0;
+        const shortHours = ship.cryoShortHours ?? 0;
+        if (shortHours > 0) {
+          const cost = `\u53EB\u9192\u4E00\u6279\u8981\u5148\u8865 ${num5(ship.reviveFood ?? 0, 1)} kg \u7CAE\u3001${num5(ship.reviveWater ?? 0)} L \u6C34\u3001${num5(oxygenLiters(ship.reviveOxygen ?? 0))} L \u6C27`;
+          peopleCard.append(
+            ctx.ui.h(
+              "div",
+              layers > 0 ? "gx-bad" : "gx-faint",
+              `\u65AD\u4F9B ${num5(shortHours)} \u6BCD\u661F\u65F6 \xB7 \u4F11\u7720\u635F\u8017 ${layers}/5 \u5C42 \xB7 ${cost}`
+            )
+          );
+        } else {
+          peopleCard.append(ctx.ui.h("div", "gx-faint", "\u8865\u7ED9\u8FD8\u591F\uFF0C\u6CA1\u6709\u6512\u4E0B\u4F11\u7720\u635F\u8017\u3002"));
+        }
         peopleCard.append(ctx.ui.h("div", "gx-faint", "\u8231\u7A7A\u4E86\u4E0D\u4F1A\u81EA\u52A8\u53BB\u4ED3\u5E93\u62FF\u8D27\uFF1A\u8865\u8231\u7528\u4ED3\u5E93\u7684 deposit\uFF0Cbuilding \u586B\u300Cpod\u300D\u3002"));
       }
       if (awake > 0) {
@@ -1618,8 +1762,9 @@ var panel5 = {
       for (const habitat of state?.habitats ?? []) {
         const rowEl = ctx.ui.h("div", "gx-item");
         rowEl.append(ctx.ui.h("span", "gx-num", `${habitat.nickname} \xB7 ${habitat.awake}/${habitat.awake + habitat.dormant} \u4EBA`));
+        const dryH = habitat.dryFood && habitat.dryFood > 0 ? `\uFF08\u5176\u4E2D\u5E72\u7CAE ${num5(habitat.dryFood, 1)}\uFF09` : "";
         rowEl.append(
-          ctx.ui.h("span", "gx-dim", `\u7CAE ${num5(habitat.food, 1)} \xB7 \u6C34 ${num5(habitat.water)} \xB7 \u6C27 ${num5(habitat.oxygen, 1)} \xB7 \u8FD8\u80FD\u6491 ${num5(habitat.hoursLeft)} \u65F6`)
+          ctx.ui.h("span", "gx-dim", `\u7CAE ${num5(habitat.food, 1)}${dryH} \xB7 \u6C34 ${num5(habitat.water)} \xB7 \u6C27 ${num5(oxygenLiters(habitat.oxygen))} L \xB7 \u8FD8\u80FD\u6491 ${num5(habitat.hoursLeft)} \u65F6`)
         );
         const structure = (state?.structures ?? []).find((item) => item.siteKey && item.kind === "habitat" && item.interiorC !== void 0);
         if (structure?.interiorC !== void 0) {
@@ -2049,7 +2194,7 @@ var protocolPanel = {
           ctx.ui.h(
             "p",
             "",
-            `${t.protoAwake} ${h.awake} \xB7 ${t.protoDormant} ${h.dormant} \xB7 ${t.protoFood} ${h.food.toFixed(1)} kg \xB7 ${t.protoWater} ${h.water.toFixed(1)} L \xB7 ${t.protoOxygen} ${h.oxygen.toFixed(1)} kg \xB7 ${t.protoHours} ${Number.isFinite(h.hoursLeft) ? `${Math.floor(h.hoursLeft)} \u6BCD\u661F\u65F6` : "\u2014"}`
+            `${t.protoAwake} ${h.awake} \xB7 ${t.protoDormant} ${h.dormant} \xB7 ${t.protoFood} ${h.food.toFixed(1)} kg \xB7 ${t.protoWater} ${h.water.toFixed(1)} L \xB7 ${t.protoOxygen} ${oxygenLiters(h.oxygen).toLocaleString("en-US")} L \xB7 ${t.protoHours} ${Number.isFinite(h.hoursLeft) ? `${Math.floor(h.hoursLeft)} \u6BCD\u661F\u65F6` : "\u2014"}`
           )
         );
       }

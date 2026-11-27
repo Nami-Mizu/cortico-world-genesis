@@ -30,6 +30,28 @@ export const LABOR_YIELD_BONUS_MAX = 0.4;
 /** 休眠的人只按清醒时的 20% 消耗——否则开局太仓促。 */
 export const DORMANT_FRACTION = 0.2;
 
+/** 着陆舱断供多久开始记「休眠损耗」：前面这些小时只是提醒，不罚。 */
+export const CRYO_GRACE_HOME_HOURS = 72;
+
+/** 宽限期之后，每多少个断供的母星时累积一层休眠损耗。 */
+export const CRYO_DEBT_HOME_HOURS = 24;
+
+/** 休眠损耗最多几层（再多也不加了，否则后期叫不醒）。 */
+export const CRYO_DEBT_MAX_LAYERS = 5;
+
+/** 叫醒时每人每层休眠损耗要补的粮、水、氧。 */
+export const CRYO_REVIVE_PER_LAYER = {
+  /** 干生物质，kg。 */
+  food: 0.4,
+  /** 饮用水，L。 */
+  water: 0.5,
+  /** 氧气，kg。 */
+  oxygen: 0.1,
+} as const;
+
+/** 叫醒前，舱里至少要先留出这么多小时的休眠补给（叫醒本身也要垫一顿）。 */
+export const CRYO_REVIVE_BUFFER_HOURS = 24;
+
 /** 每人每母星时的消耗（清醒）。 */
 export const PER_PERSON_HOUR = {
   /** 干生物质（当口粮）。 */
@@ -89,6 +111,8 @@ export const KILN_KJ_PER_HOUR = 100;
 export const KILN_BIOMASS_PER_HOUR = 1;
 export const KILN_CHARCOAL_PER_BIOMASS = 0.25;
 export const KILN_ASH_PER_BIOMASS = 0.15;
+/** 炭化炉自己的料仓：每样（生物质/活性炭/草木灰）各按这个上限算——它也是容器。 */
+export const KILN_CAPACITY_KG = 200;
 
 /** 水泵：每小时抽多少淡水（kg）。海水只能脱盐，产出打对折。 */
 export const PUMP_WATER_PER_HOUR = 20;
@@ -102,9 +126,21 @@ export const PURIFIER_RAW_WATER_PER_HOUR = 1.2;
 export const PURIFIER_CHARCOAL_PER_HOUR = 0.05;
 export const PURIFIER_DRINK_PER_HOUR = 1;
 
-/** 封装器：氧气 + 钢瓶 → 氧气瓶。 */
+/** 管路：泵、净化器、抽氧的提取器都要接一根出口管，最远接到这么远。 */
+export const PIPE_MAX_KM = 5;
+/** 净化器的原水缓冲：泵把水打进这个内仓，净化器再从里面取。 */
+export const PIPE_BUFFER_KG = 200;
+
+/** 封装器：容器 + 加工机——生物质 → 干粮、氧气 + 钢瓶 → 氧气瓶、液氨 + 钢瓶 → 罐装液氨。 */
 export const SEALER_KJ_PER_HOUR = 300;
-export const SEALER_OXYGEN_PER_HOUR = 0.5;
+/** 装氧气瓶的速率：每母星时至多一瓶（tick 按 1 小时一步，所以用整瓶节流，不攒小数）。 */
+export const SEALER_BOTTLES_PER_HOUR = 1;
+/** 封装器自己的料仓：每种料/成品各按这个上限算（它是容器，不是堆场）。 */
+export const SEALER_CAPACITY_KG = 200;
+/** 压干粮的速率上限：每小时最多吃 20 kg 新鲜食物（每 kg 另要 500 kJ）。 */
+export const SEALER_DRY_KG_PER_HOUR = 20;
+/** 液氨装罐速率：每小时最多 2 罐（一个钢瓶一罐）。 */
+export const SEALER_CANS_PER_HOUR = 2;
 /** 一个钢瓶装得下多少 kg 氧气。 */
 export const O2_PER_BOTTLE = 5;
 

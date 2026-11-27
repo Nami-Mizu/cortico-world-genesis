@@ -24,6 +24,8 @@ export interface ShellInfo {
   tungsten?: number;
   speed?: number;
   baseMinutesPerHomeHour?: number;
+  /** 时间是否暂停着。 */
+  paused?: boolean;
 }
 
 export interface Shell {
@@ -61,6 +63,16 @@ export function createShell(ctx: WebUiPanelContext, opts: { title: string; desc?
   sheet.body.append(root);
   ctx.root.append(sheet.el);
 
+  // 事件吐司：新事件从右下角滑进来，6 秒后自己走。
+  const toasts = ctx.ui.h('div', 'gx-toasts');
+  root.append(toasts);
+  let lastToastId = -1;
+  const showToast = (text: string, bad = false) => {
+    const item = ctx.ui.h('div', bad ? 'gx-toast gx-bad' : 'gx-toast', text);
+    toasts.append(item);
+    window.setTimeout(() => item.remove(), 6_000);
+  };
+
   const clock = ctx.ui.h('span', 'gx-num');
   const where = ctx.ui.h('span', 'gx-dim');
   const energy = ctx.ui.h('span', 'gx-num');
@@ -93,7 +105,29 @@ export function createShell(ctx: WebUiPanelContext, opts: { title: string; desc?
     void ctx.refresh();
   };
   speedWrap.append(speedInput, speedLabel);
-  topbar.append(clock, where, ctx.ui.h('span', 'gx-spacer'), speedWrap, energy, energyBar, tungsten, credits, ship, charter);
+
+  // 暂停：忙别的事情的时候先把时间冻住，免得游戏事件把人叫回来。
+  let pausedNow = false;
+  const pauseBtn = ctx.ui.button('暂停', { size: 'sm' });
+  const paintPause = (paused: boolean): void => {
+    pausedNow = paused;
+    pauseBtn.textContent = paused ? '继续' : '暂停';
+    pauseBtn.style.color = paused ? 'var(--gx-warn)' : '';
+    clock.className = paused ? 'gx-num gx-warn' : 'gx-num';
+    clock.title = paused ? '时间已暂停 —— 点「继续」恢复' : '';
+  };
+  pauseBtn.onclick = async () => {
+    try {
+      const result = await ctx.invoke<{ text?: string }>('pause', [!pausedNow]);
+      paintPause(!pausedNow);
+      const said = (result as { text?: string } | null)?.text;
+      if (said) ctx.ui.toast(said, 'ok');
+    } catch (e) {
+      ctx.ui.toast(e instanceof Error ? e.message : String(e), 'bad');
+    }
+    void ctx.refresh();
+  };
+  topbar.append(clock, where, ctx.ui.h('span', 'gx-spacer'), speedWrap, pauseBtn, energy, energyBar, tungsten, credits, ship, charter);
 
   return {
     root,
@@ -115,10 +149,12 @@ export function createShell(ctx: WebUiPanelContext, opts: { title: string; desc?
         speedLabel.textContent = minutes === undefined ? `×${info.speed}` : `×${info.speed} · ${minutes < 1 ? minutes.toFixed(2) : Math.round(minutes)} 分/时`;
       }
       if (info.credits !== undefined) credits.textContent = `💳 ${num(info.credits)}`;
+      if (info.paused !== undefined) paintPause(info.paused);
     },
 
     update(state: GenesisPanelState | null) {
       if (!state || state.locked) {
+        paintPause(false);
         clock.textContent = '未创世';
         where.textContent = '';
         energy.textContent = '';
@@ -133,6 +169,7 @@ export function createShell(ctx: WebUiPanelContext, opts: { title: string; desc?
       where.textContent = state.game?.where ?? '';
       const power = state.power;
       if (power) {
+        paintPause(Boolean(power.paused));
         const ratio = power.capacityKj > 0 ? power.energyKj / power.capacityKj : 0;
         energy.textContent = `⚡ ${num(power.energyKj)} / ${num(power.capacityKj)} kJ`;
         energy.className = ratio < 0.1 ? 'gx-num gx-bad' : ratio < 0.25 ? 'gx-num gx-warn' : 'gx-num';
@@ -161,6 +198,15 @@ export function createShell(ctx: WebUiPanelContext, opts: { title: string; desc?
         tungsten.textContent = '';
         credits.textContent = '';
         ship.textContent = '';
+      }
+      const events = state.recentEvents ?? [];
+      const newest = events.length > 0 ? events[events.length - 1]!.id : lastToastId;
+      if (lastToastId < 0) {
+        lastToastId = newest;
+      } else {
+        const fresh = events.filter((event) => event.id > lastToastId).slice(-3);
+        for (const event of fresh) showToast(event.text, /断供|罢工|死|失败|塌|漏/.test(event.text));
+        if (newest > lastToastId) lastToastId = newest;
       }
       const c = state.power?.charter;
       if (c?.charter === 'tourism') {

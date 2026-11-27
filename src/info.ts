@@ -10,6 +10,9 @@ import {
   ARM_MAX_PER_PLANET,
   ARM_RANGE_KM,
   BUILD_SPECS,
+  CLOUD_COMPUTE_PER_HOUR,
+  CLOUD_MAX_PER_PLANET,
+  CLOUD_STAFF_NEEDED,
   COOLER_COST_KJ,
   DUTY_MAX_SITES,
   DUTY_RANGE_KM,
@@ -23,6 +26,7 @@ import { COUNTER_COST_KJ, MONITOR_COST_KJ, SAIL_COST_KJ, SAIL_KJ_PER_HOME_HOUR, 
 import { RESOURCE_LABELS, SPECIES } from './flora.ts';
 import { LABOR_YIELD_BONUS, LABOR_YIELD_BONUS_MAX, RESIDENTS_PER_LABOR } from './life.ts';
 import { SELL_GOODS } from './trade.ts';
+import { CLOUD_RENT_RATES } from './trade.ts';
 import { REALISM_CORE_COST_KJ, REALISM_CORE_UPKEEP_KJ_PER_HOUR } from './life.ts';
 
 export type InfoKind = 'building' | 'resource' | 'crop' | 'upgrade' | 'mechanic';
@@ -87,9 +91,9 @@ const BUILDING_NOTES: Record<string, Note> = {
     pitfalls: '每格每母星时 1,250 kJ，按活跃格数收钱；断电 48 母星时后改造会慢慢退回；群系在 100% 那一刻才翻。',
   },
   pump: {
-    about: '从有水的格子里抽水，装进容器。',
-    usage: '建在有水的站点（湖、海、湿地），把出水接到仓库或冷库。',
-    pitfalls: '旱地站点抽不到水；没容器可接就不产水。',
+    about: '从有水的格子里抽水，打进净化器的原水缓冲。',
+    usage: '建在有水的站点（湖、海、湿地），再用 `genesis_pipe { from: "<泵 id>", to: "<净化器 id>" }` 把出口接到 5 km 内的净化器。',
+    pitfalls: '旱地站点抽不到水；出口只能接净化器（不能直接接仓库/居所），没接就不出水。',
   },
   warehouse: {
     aliases: ['仓', 'wh'],
@@ -110,25 +114,25 @@ const BUILDING_NOTES: Record<string, Note> = {
     pitfalls: '一次只装 250 kg；发射要看天气窗口。',
   },
   kiln: {
-    aliases: ['炭化炉', '草木灰'],
-    about: '把生物质烧成草木灰——补矿物质，但氮会烧掉。',
-    usage: '烧出来的灰用 `genesis_ash` 撒到站点。',
-    pitfalls: '别指望它补氮；灰撒多了会压肥力。',
+    aliases: ['炭化炉', '活性炭', '草木灰'],
+    about: '把生物质焖成活性炭（1 kg 生物质 → 0.25 kg 活性炭 + 0.15 kg 草木灰）。它自己就是容器：生物质倒进去，它在里面烧。',
+    usage: '`genesis_install { id: "kiln" }`（30,000 kJ + 1 钨）；用 `genesis_store { action: "deposit", building: "<它的 id>", resource: "biomass" }` 把生物质倒进去，成品也从它里面取（同站点的净化器会直接来取炭）。',
+    pitfalls: '料仓每种 200 kg；生物质不往里倒，它就空转。',
   },
   purifier: {
-    about: '把生水净化成能喝的饮用水。',
-    usage: '接水源，出水进冷库或居所。',
-    pitfalls: '很耗电；没水可净化就空转。',
+    about: '把泵打来的原水净化成能喝的饮用水，产进接好的仓库/居所/着陆舱。',
+    usage: '先用 `genesis_pipe { from: "<净化器 id>", to: "<仓库或居所 id>/<pod>" }` 接出口；原水从自己的 200 kg 缓冲取（旧档会从站点堆场取）。',
+    pitfalls: '很耗电；没接出口、没原水或没活性炭就空转。',
   },
   sealer: {
-    about: '把食物封装成干粮，腐烂慢很多。',
-    usage: '接仓库，把生物质封装成口粮。',
-    pitfalls: '封装要耗电和材料；干粮还是会被吃光。',
+    about: '一台容器 + 加工机：生物质压成干粮、氧气装瓶、液氨装罐；它自己存 200 kg 料与成品。',
+    usage: '`genesis_install { id: "sealer" }`（60,000 kJ + 1 钨），用 `genesis_store { action: "deposit", building: "<它的 id>" }` 把生物质/氧气/液氨倒进去，再 `action: "dry"` 压干粮，或等它自己跑；成品从它里面取。',
+    pitfalls: '钢瓶要留在背包里（可反复用）；它只收生物质、氧气、液氨和三样成品，别的倒不进去；干粮不再用炭化炉。',
   },
   atmo_extractor: {
-    about: '从大气里分离氧气，装瓶或直接进居所。',
-    usage: '建在站点，把氧气出口接到居所或仓库。',
-    pitfalls: '大气太稀薄的行星产率很低；耗电大户。',
+    about: '从大气里分离氧气，直接供进居所或着陆舱。',
+    usage: '建在站点，再用 `genesis_pipe { from: "<提取器 id>", to: "<居所 id>/<pod>" }` 接出口；抽氧的提取器只能接居所或着陆舱。',
+    pitfalls: '接去仓库不行（氧要直接供到人在的地方）；大气太稀薄的行星产率很低；耗电大户。',
   },
   habitat: {
     aliases: ['住所', '房子'],
@@ -161,8 +165,8 @@ const BUILDING_NOTES: Record<string, Note> = {
   },
   rectifier: {
     aliases: ['电塔', '电网'],
-    about: '行星电网的节点：把电送到 2,000 km 内的站点。',
-    usage: '`genesis_install { id: "rectifier" }`；`genesis_grid` 看覆盖，`grid_in` 手动搬 10,000 kJ。',
+    about: '行星电网的节点：把电送到 2,000 km 内的站点，也能替一次性大支出付款（先扣背包，不够再扣本星电网）。',
+    usage: '`genesis_install { id: "rectifier" }`；`genesis_grid` 看覆盖，`grid_in` 手动搬 10,000 kJ；建造/升级/奇观/执照等大支出会自动先扣背包、再扣这颗行星的电网。',
     pitfalls: '搬运有 10% 损耗；超出 2,000 km 就够不着。',
   },
   terminal: {
@@ -189,6 +193,12 @@ const BUILDING_NOTES: Record<string, Note> = {
     usage: `\`genesis_install { id: "duty", habitat, store, sites: [...] }\`（${DUTY_RANGE_KM} km 内、最多 ${DUTY_MAX_SITES} 个站点）；改绑用 \`genesis_duty\`。`,
     pitfalls: `没终端人不干活；必须通电；收成进值班仓库，仓库满了就停；施肥补不了氮；增产 +${Math.round(LABOR_YIELD_BONUS * 100)}%/份、单站封顶 +${Math.round(LABOR_YIELD_BONUS_MAX * 100)}%。`,
   },
+  cloud_cluster: {
+    aliases: ['云超算', '算力出租', '租算力'],
+    about: `科技线的现金流：把计算力按母星时租给星际商人，每点 ${CLOUD_RENT_RATES[2]}–${CLOUD_RENT_RATES[3]} 信用点（望远镜 lv2/lv3）。`,
+    usage: '`genesis_install { id: "cloud_cluster" }`（600,000 kJ + 40 份钨 + 4 母星时）；先买技术星系执照，望远镜修到 lv2 才租得出去。',
+    pitfalls: `每座每小时最多租 ${CLOUD_COMPUTE_PER_HOUR} 点、一颗星最多 ${CLOUD_MAX_PER_PLANET} 座、要 ${CLOUD_STAFF_NEEDED} 名在册员工看着；算力先供富集塔，再出租，剩下的才给 S2 机关。`,
+  },
 };
 
 const CAPACITY_KINDS: Array<StructureRecord['kind']> = [
@@ -206,7 +216,7 @@ function capacityFact(kind: StructureRecord['kind']): string | null {
   if (!cap) return null;
   if (kind === 'terminal') return `缓冲：${cap} kg + ${TERMINAL_BAG_SLOTS} 袋（收货口，不是仓库）`;
   if (kind === 'rocket') return `货舱：${cap} kg`;
-  if (kind === 'habitat') return `内仓：${cap} kg（食物 300 kg / 水 300 L / 氧气 60 kg）`;
+  if (kind === 'habitat') return `内仓：${cap} kg（食物 300 kg / 水 300 L / 氧气 42,000 L）`;
   return `容量：${cap} kg + 20 袋种子`;
 }
 
@@ -218,8 +228,12 @@ const RESOURCE_NOTES: Record<string, { aliases?: string[]; about: string; usage?
   antifreeze: { aliases: ['抗冻蛋白'], about: '冰藻产的抗冻蛋白，耐寒作物的关键材料。', usage: '卖给商人；育种/诱变时用。' },
   fiber: { aliases: ['纤维'], about: '苔藓产的纤维，绳子、布、建材都要。', usage: '卖给商人；蓝图和惰性气体室要。' },
   lichen_acid: { aliases: ['地衣酸'], about: '地衣产的酸，最贵的天然产物之一。', usage: '卖给商人；少量用于医药。' },
+  dry_food: { aliases: ['干粮', '口粮'], about: '封装器压出来的干口粮：1 kg 新鲜食物 → 0.6 kg，保质期 720 母星时。', usage: '封装器压；住人的地方（居所、着陆舱）当饭吃（1 kg 干粮顶 1.67 kg 新鲜）；商人也卖（70 信用点/kg，每天 20 kg，直接进背包）。', pitfalls: '商人收购价只有 45/kg——从商人手里买来再卖回去是亏的。' },
   slag: { aliases: ['尾矿', '矿渣'], about: '挖钨的废料：占地方、不能赚钱，但商人肯收（净价 0）。', usage: '交易终端 `target: "slag"` 自动清；或回填。', pitfalls: '每天收不了多少（50 kg）；堆满 500 kg 采矿机就停。' },
   tungsten: { aliases: ['钨', 'w'], about: '战略金属：几乎所有高级建筑都要消耗。', usage: '采矿机产；商人也卖（700 信用点/份）。', pitfalls: '矿脉有限，挖完那格就没了。' },
+  ash: { aliases: ['草木灰', '灰'], about: '炭化炉与火电站的副产物：补磷、钾、微量元素，不补氮。', usage: '撒进站点：`genesis_fertilize { material: "ash", kg }`（0.05 母星时）；也可整批卖掉。', pitfalls: '别指望它补氮——氮只靠蓝藻、藻肥、罐装液氨。' },
+  fertilizer: { aliases: ['复合肥'], about: '商人卖的混合肥：氮给得少，磷钾微量给得多。', usage: '`genesis_buy { kind: "fertilizer", kg }` 买（每公斤更贵，一天 30 kg），再 `genesis_fertilize { material: "fertilizer", kg }` 撒。', pitfalls: '不能替代氮——氮仍然要靠生物固氮或液氨。' },
+  canned_ammonia: { aliases: ['液氨瓶', '罐装液氨'], about: '封装器把液氨装进钢瓶：一罐 +0.1 氮，空钢瓶退回背包。', usage: '`genesis_fertilize { material: "ammonia", kg: 2 }`（kg 是罐数，施到当前站点）。', pitfalls: '要用【封装器】把液氨装罐；钢瓶不够就装不出来。' },
 };
 
 export const INFO_ENTRIES: InfoEntry[] = (() => {
@@ -261,13 +275,14 @@ export const INFO_ENTRIES: InfoEntry[] = (() => {
       label: '着陆舱（pod）',
       aliases: ['着陆舱', '舱', 'pod', '补给舱', '着陆器'],
       facts: [
-        '容量：干粮 40 kg、饮用水 160 L、氧气 24 kg',
-        '睡着的人先吃它：每人每母星时 0.005 kg 粮 / 0.02 L 水 / 0.007 kg 氧',
-        '三样都见底也不会死人，只是继续睡——叫醒之后才吃居所内仓',
+        '容量：口粮 40 kg + 干粮 24 kg、饮用水 160 L、氧气 16,800 L',
+        '睡着的人先吃它：每人每母星时 0.005 kg 粮 / 0.02 L 水 / 4.9 L 氧（氧气按 1 kg ≈ 700 L 折算；干粮按 1 kg 顶 1.67 kg 新鲜）',
+        '三样给不齐不会死人，但断供超过 72 母星时开始攒休眠损耗：每 24 小时一层，最多 5 层',
+        '叫醒时每人每层补 0.4 kg 粮、0.5 L 水、70 L 氧，另加 24 小时垫底补给；补不齐就叫不醒',
       ],
       about: '开局那艘着陆器剩下的补给舱。它是全船最靠得住的一口粮，也是唯一没有建筑图纸的容器。',
-      usage: '补舱：genesis_store { action: "deposit", building: "pod", resource: "biomass", kg: 10 }（水用 water_drink、氧用 oxygen）；取出来用 action: "withdraw"；先看余量用 action: "list"。',
-      pitfalls: '只认干粮、饮用水、氧气三样；舱空之后不会自动去仓库拿，得你自己搬。',
+      usage: '补舱：genesis_store { action: "deposit", building: "pod", resource: "biomass", kg: 10 }（干粮用 dry_food、水用 water_drink、氧用 oxygen）；取出来用 action: "withdraw"；先看余量用 action: "list"。',
+      pitfalls: '只认口粮、干粮、饮用水、氧气四样；舱空之后不会自动去仓库拿，得你自己搬；断供攒下的休眠损耗不会自己消掉，只会算在叫醒的那一刻。',
     },
     {
       id: 'sail',
@@ -383,6 +398,46 @@ export const INFO_ENTRIES: InfoEntry[] = (() => {
       usage: '`genesis_survey` 采样，每个站点每天一次。',
       pitfalls: '不采就没有；数据本身不能当电用。',
     },
+    {
+      id: 'charcoal',
+      label: '活性炭',
+      aliases: ['炭', '木炭', 'charcoal'],
+      about: '生物质在炭化炉里焖出来的燃料兼净化材料：1 kg 生物质出 0.25 kg 活性炭（顺带 0.15 kg 草木灰）。',
+      usage: '炭化炉产；净化器做饮用水要用（每母星时 0.05 kg）；火电站烧它最耐烧（6,000 kJ/kg，生物质只有 3,750）；商人卖 20 信用点/kg（每天 20 kg，直接进背包）。',
+      pitfalls: '不提前备一点，净化器就空转；商人只卖不收，别想倒手赚钱。',
+    },
+    {
+      id: 'water',
+      label: '原水',
+      aliases: ['生水', 'raw water'],
+      about: '水泵抽上来的生水，不能直接喝。',
+      usage: '水泵接净化器（`genesis_pipe`），净化器 1.2 kg 原水 + 0.05 kg 活性炭 → 1 kg 饮用水。',
+      pitfalls: '泵没接管路、或接的不是净化器，就一滴不出；海水站点产出打对折。',
+    },
+    {
+      id: 'water_drink',
+      label: '饮用水',
+      aliases: ['净水', 'drink'],
+      about: '净化器处理过的水，醒着的人和休眠的人都靠它。',
+      usage: '净化器产，打进接好的仓库、居所或着陆舱；每人每母星时 0.1 kg（休眠时降到 20%）。',
+      pitfalls: '断水先掉健康；居所内仓上限 300 kg。',
+    },
+    {
+      id: 'oxygen',
+      label: '氧气',
+      aliases: ['o2', 'O₂'],
+      about: '可呼吸的氧气：水生藻类光合放氧，或大气提取器直接从空气里分。',
+      usage: '藻类站点每长 1 kg 干重放 840 L 氧；抽氧提取器 1,400 L/母星时，出氧口接居所或着陆舱；每人每母星时 24.5 L（休眠 20%）。1 kg 氧 ≈ 700 L，游戏界面按升显示，存档内部按 kg。',
+      pitfalls: '提取器要星球大气含氧 ≥15%，接仓库不行；没接管路就进不了居所。',
+    },
+    {
+      id: 'o2_bottle',
+      label: '氧气瓶',
+      aliases: ['氧气罐', 'bottle'],
+      about: '封装器把 3,500 L 氧气压进一个钢瓶，钢瓶可以反复用。',
+      usage: '封装器产；搬进居所会当场拆开，氧气进内仓、钢瓶退回背包。',
+      pitfalls: '钢瓶留在背包里别弄丢，装瓶一次只用一个。',
+    },
   ];
 
   for (const extra of extras) {
@@ -463,7 +518,7 @@ export const INFO_ENTRIES: InfoEntry[] = (() => {
       kind: 'upgrade',
       label: '火花塞',
       aliases: ['火花', 'spark'],
-      facts: ['手摇一次：15 / 30 / 50 kJ'],
+      facts: ['手摇一次：基础 50 kJ，火花塞 lv1–lv3 是 200 / 350 / 500 kJ'],
       about: '让手摇发电机更有效率。',
       usage: '`genesis_upgrade { id: "spark_plug" }`。',
       pitfalls: '还是得人手摇。',

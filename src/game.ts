@@ -47,6 +47,11 @@ import {
   EXTRACTOR_KJ_PER_HOUR,
   EXTRACTOR_MIN_O2_FRACTION,
   BIRTH_HEALTHY_HOME_HOURS,
+  CRYO_DEBT_HOME_HOURS,
+  CRYO_DEBT_MAX_LAYERS,
+  CRYO_GRACE_HOME_HOURS,
+  CRYO_REVIVE_BUFFER_HOURS,
+  CRYO_REVIVE_PER_LAYER,
   EXTRACTOR_OXYGEN_PER_HOUR,
   FULL_HABITAT_DEMAND,
   FULL_HABITAT_DORMANT_DEMAND,
@@ -54,6 +59,7 @@ import {
   HABITAT_UPKEEP_KJ_PER_HOUR,
   KILN_ASH_PER_BIOMASS,
   KILN_BIOMASS_PER_HOUR,
+  KILN_CAPACITY_KG,
   KILN_CHARCOAL_PER_BIOMASS,
   KILN_KJ_PER_HOUR,
   LABOR_PER_HOUR,
@@ -61,6 +67,8 @@ import {
   O2_PER_BOTTLE,
   OXYGEN_PER_KG_GROWTH,
   PEOPLE_PER_HABITAT,
+  PIPE_BUFFER_KG,
+  PIPE_MAX_KM,
   SHIP_CREW,
   PUMP_WATER_PER_HOUR,
   PURIFIER_CHARCOAL_PER_HOUR,
@@ -72,14 +80,18 @@ import {
   RESIDENTS_PER_LABOR,
   SEA_WATER_COAST_KM,
   SEA_WATER_FACTOR,
+  SEALER_BOTTLES_PER_HOUR,
+  SEALER_CANS_PER_HOUR,
+  SEALER_CAPACITY_KG,
+  SEALER_DRY_KG_PER_HOUR,
   SEALER_KJ_PER_HOUR,
-  SEALER_OXYGEN_PER_HOUR,
   SITE_STORE_CAPACITY_KG,
   WAREHOUSE_ROT_FACTOR,
   type AtmosphereReading,
 } from './life.ts';
 import { GENE_LABELS, orderText, ordersForDay, type Order } from './orders.ts';
 import { protocolComplete, protocolDone, protocolStatus, PROTOCOL_TASKS } from './protocol.ts';
+import { oxygenLiters, POD_LIMIT_LABELS } from './units.ts';
 import { bodyHoursFromHome, daylightHomeHoursAt, moonSunBody, planetSunBody, sunPosition, type SunBody, type SunPosition } from './sun.ts';
 import {
   addNutrients,
@@ -179,6 +191,7 @@ import {
   TELESCOPE_LEVELS,
   TELESCOPE_MAX_LEVEL,
   fertilizerPriceKj,
+  cloudRentRate,
   telescopeLevel,
   telescopeLimitFactor,
   SUBAGENT_LEVELS,
@@ -256,6 +269,11 @@ export interface GameState {
   homePlanetIndex: number;
   /** 创世时刻（现实毫秒），对应 0 年 0 日 0 时。 */
   epochRealMs: number;
+  /**
+   * 时间暂停的锚点（现实毫秒）：有值 = 暂停中，母星时就停在这一刻。
+   * 恢复时把 epochRealMs 与在途时刻整体后移「暂停了多久」，时钟不会跳。
+   */
+  pausedAtRealMs?: number;
   /** 1 星球时 = 多少现实毫秒（= 自转周期 / 24，可按时间加速）。 */
   msPerPlanetHour: number;
   /** 时间倍速（1–200）：只影响「现实时间 → 母星时」的换算，不改历法。 */
@@ -266,6 +284,13 @@ export interface GameState {
   reputation?: number;
   /** 计算力存量（只有科技线用）。 */
   compute?: number;
+  /** 【云超算】今天已经租出去的算力（点）与换到的信用点：面板看板与每天一条日报用。 */
+  rentedCompute?: number;
+  rentCreditsToday?: number;
+  /** 上一次「算力租约」日报是哪一天（日号），换日时清零当日计数。 */
+  rentDay?: number;
+  /** 云超算累计收到的信用点（跟着存档走，再创世也会带走）。 */
+  rentCreditsTotal?: number;
   /** 昨天来过多少游客（面板显示用）。 */
   visitorsYesterday?: number;
   /** 员工数（外星雇员，吃工资）。 */
@@ -276,6 +301,10 @@ export interface GameState {
   lastPayrollDay?: number;
   /** 上一次特许提醒的日号。 */
   lastCharterWarnDay?: number;
+  /** 上一次「着陆舱断供」事件发生在第几母星时（最多每 6 母星时报一条）。 */
+  lastLowstockHomeHours?: number;
+  /** 着陆舱累计断供了多少母星时：超过宽限期后每 24 小时一层休眠损耗，叫醒时要补料。 */
+  cryoShortHours?: number;
   /** 员工流失按天结算，避免一次清零。 */
   lastAttritionDay?: number;
   /** 唯一的奇观工程（一次只能建一座）。 */
@@ -402,7 +431,7 @@ export interface Upgrades {
    */
   telescope: number;
   /**
-   * 火花塞：0…3，决定人类手摇动能发电机一次给多少 kJ（5 → 15 → 30 → 50）。
+   * 火花塞：0…3，决定人类手摇动能发电机一次给多少 kJ（50 → 200 → 350 → 500）。
    * 见 `trade.ts` 的 `SPARK_PLUG_LEVELS`。
    */
   sparkPlug: number;
@@ -465,6 +494,7 @@ export interface StructureRecord {
   | 'compute_array'
   | 'heavy_water'
   | 'enrichment'
+  | 'cloud_cluster'
     | 'duty'
   | 'fence'
   | 'scarecrow'
@@ -504,6 +534,11 @@ export interface StructureRecord {
   output?: string;
   /** 机械臂：只搬这些资源（白名单）；不设 = 全搬。 */
   items?: string[];
+  /**
+   * 管路：这座建筑把产出打进哪一座建筑（泵 → 净化器；净化器 → 仓库/居所/着陆舱；抽氧提取器 → 居所/着陆舱）。
+   * 着陆舱不是建筑，用 `pod` 这个固定 id 表示。
+   */
+  pipesOut?: string;
   /** 上次报「环路」是哪一天（同一组环一天只报一次）。 */
   lastCycleWarnDay?: number;
   /** 空天母舰：住着几个人（最大 CARRIER_CREW_CAP）。 */
@@ -652,7 +687,42 @@ export function minutesPerHomeHour(state: GameState): number {
 }
 
 export function nowPlanetHours(state: GameState, nowMs: number): number {
-  return Math.max(0, ((nowMs - state.epochRealMs) * (state.speed ?? DEFAULT_SPEED)) / state.msPerPlanetHour);
+  // 暂停时所有「现在」都按暂停那一刻算：时钟、生长、结算一起停住。
+  const at = state.pausedAtRealMs ?? nowMs;
+  return Math.max(0, ((at - state.epochRealMs) * (state.speed ?? DEFAULT_SPEED)) / state.msPerPlanetHour);
+}
+
+/** 时间是不是暂停着。 */
+export function isTimePaused(state: GameState): boolean {
+  return state.pausedAtRealMs !== undefined && state.pausedAtRealMs !== null;
+}
+
+/** 暂停：记住这一刻，之后 nowPlanetHours 不再往前走。重复暂停不动锚点。 */
+export function pauseTime(state: GameState, nowMs: number): GameState {
+  if (isTimePaused(state)) return state;
+  return { ...state, pausedAtRealMs: nowMs };
+}
+
+/**
+ * 恢复：把 epoch 与在途时刻一起后移「暂停了多久」，
+ * 于是恢复后的第一刻正好接上暂停前的那一刻，不会凭空多出一段时间。
+ */
+export function resumeTime(state: GameState, nowMs: number): GameState {
+  if (!isTimePaused(state)) return state;
+  const pausedMs = Math.max(0, nowMs - (state.pausedAtRealMs as number));
+  const next: GameState = {
+    ...state,
+    epochRealMs: state.epochRealMs + pausedMs,
+  };
+  delete (next as { pausedAtRealMs?: number }).pausedAtRealMs;
+  if (next.transit) {
+    next.transit = {
+      ...next.transit,
+      departRealMs: next.transit.departRealMs + pausedMs,
+      arriveRealMs: next.transit.arriveRealMs + pausedMs,
+    };
+  }
+  return next;
 }
 
 export function timeText(state: GameState, nowMs: number): string {
@@ -711,6 +781,10 @@ export function startGame(system: StarSystem, opts: StartOptions, nowMs: number)
     speed: DEFAULT_SPEED,
     reputation: 0,
     compute: 0,
+    rentedCompute: 0,
+    rentCreditsToday: 0,
+    rentCreditsTotal: 0,
+    rentDay: 0,
     visitorsYesterday: 0,
     staff: 0,
     lastCharterHomeHours: 0,
@@ -890,6 +964,8 @@ export function lookAt(system: StarSystem, state: GameState, radiusKm: number): 
 
 /** 现实时间走到 nowMs：若已过抵达时刻，结算并推「已到达」事件。 */
 export function tick(system: StarSystem, state: GameState, nowMs: number): { state: GameState; events: GameEvent[] } {
+  // 暂停：整条链一跳都不走——不结算、不到达、不推事件。
+  if (isTimePaused(state)) return { state, events: [] };
   const settled = settlePower(system, state, nowMs);
   const mined = advanceMiners(system, settled, nowMs);
   const armed = advanceArms(system, mined, nowMs);
@@ -1237,7 +1313,9 @@ export function settlePower(system: StarSystem, state: GameState, nowMs: number)
       if (drained >= 0) grids[key] = drained;
       else {
         grids[key] = 0;
-        shortfall[key] = (shortfall[key] ?? 0) - drained;
+        // 缺口按「每小时」记账：后面统一乘 hours，这里不能再存整段时间的 kJ，
+        // 否则会被乘两次（电网见底的那一小时会按 hours² 扣电池，越等越负）。
+        shortfall[key] = (shortfall[key] ?? 0) + -drained / hours;
       }
     } else {
       batteryUpkeep += cost;
@@ -1698,6 +1776,154 @@ export function relinkArm(
   };
 }
 
+// —— 管路：泵 → 净化器 → 仓库/居所/着陆舱；抽氧提取器 → 居所/着陆舱 ——
+
+/** 有出口管的建筑：水泵、净化器、抽氧的大气提取器。 */
+export const PIPE_SOURCE_KINDS: readonly string[] = ['pump', 'purifier', 'atmo_extractor'];
+
+/** 着陆舱不是建筑，用这个固定 id 当管路终点（与 SHIP_POD_ID 同值，测试里有断言锁着）。 */
+export const PIPE_POD_TARGET = 'pod';
+
+/** 这台设备的出口能接哪些目标（按建筑种类）。 */
+export function pipeTargetsFor(kind: StructureRecord['kind']): string[] {
+  if (kind === 'pump') return ['purifier'];
+  if (kind === 'purifier') return [...STORAGE_KINDS, 'habitat', PIPE_POD_TARGET];
+  if (kind === 'atmo_extractor') return ['habitat', PIPE_POD_TARGET];
+  return [];
+}
+
+/** 出口规则的一句话说明（报错时用）。 */
+export function pipeRuleText(from: StructureRecord): string {
+  if (from.kind === 'pump') return '水泵的出口只能接净化器：抽上来的原水得先净化才能喝。';
+  if (from.kind === 'purifier') return '净化器的出口只能接仓库、居所或着陆舱。';
+  if (from.kind === 'atmo_extractor') return '抽氧的提取器只能接居所或着陆舱：氧气要直接供到人在的地方。';
+  return `${BUILD_SPECS[from.kind].label}没有出口管。`;
+}
+
+/** 某个管路目标的显示名。 */
+export function pipeTargetLabel(state: GameState, toId: string): string {
+  if (toId === PIPE_POD_TARGET) return '着陆舱';
+  const to = state.structures.find((s) => s.id === toId);
+  return to ? `${BUILD_SPECS[to.kind].label} ${to.id}` : toId;
+}
+
+/** 两台设备之间隔多远（km）；找不到站点就返回 NaN。 */
+function pipeDistanceKm(system: StarSystem, state: GameState, from: StructureRecord, to: StructureRecord): number {
+  // 同一个站点（1 km²）里的两台设备，管路就是相邻的，不用再算地表距离。
+  if (from.siteKey === to.siteKey) return 0;
+  const a = state.sites.find((s) => s.key === from.siteKey);
+  const b = state.sites.find((s) => s.key === to.siteKey);
+  if (!a || !b) return Number.NaN;
+  const planet = system.planets[from.planetIndex - 1];
+  if (!planet) return Number.NaN;
+  return surfaceDistanceKm(a.latDeg, a.lonDeg, b.latDeg, b.lonDeg, planet.radiusEarth * 6371);
+}
+
+/** 检查一根管路是否合法（接上与迁移共用）。 */
+export function assertPipeWiring(system: StarSystem, state: GameState, from: StructureRecord, toId: string): void {
+  if (!PIPE_SOURCE_KINDS.includes(from.kind)) throw new Error(pipeRuleText(from));
+  const gas = from.extractGas ?? 'oxygen';
+  if (from.kind === 'atmo_extractor' && gas !== 'oxygen') {
+    throw new Error('这台提取器抽的是氨/甲烷，产出走母舰货舱，不用接管路。');
+  }
+  const allowed = pipeTargetsFor(from.kind);
+  const label = BUILD_SPECS[from.kind].label;
+  if (toId === PIPE_POD_TARGET) {
+    if (!allowed.includes(PIPE_POD_TARGET)) throw new Error(pipeRuleText(from));
+    if (from.planetIndex !== state.homePlanetIndex) {
+      throw new Error(`着陆舱停在母星（${state.homePlanetIndex} 号星）上，${from.planetIndex} 号星上的${label}接不过去。`);
+    }
+    return;
+  }
+  const to = state.structures.find((s) => s.id === toId);
+  if (!to) throw new Error(`没有这座建筑：${toId}`);
+  if (to.id === from.id) throw new Error('出口不能接自己。');
+  if (!allowed.includes(to.kind)) throw new Error(pipeRuleText(from));
+  if (to.planetIndex !== from.planetIndex) {
+    throw new Error(`管路不过行星：${label}在 ${from.planetIndex} 号星，${toId} 在 ${to.planetIndex} 号星。`);
+  }
+  const km = pipeDistanceKm(system, state, from, to);
+  if (Number.isFinite(km) && km > PIPE_MAX_KM + 1e-9) {
+    throw new Error(`管路接不到 ${toId}：两边隔了 ${km.toFixed(1)} km，一根管子最多 ${PIPE_MAX_KM} km——把设备挪近一点。`);
+  }
+}
+
+/** 给一台设备接上/拆掉出口管（`toId` 传 undefined 就是拆掉）。 */
+export function setStructurePipe(
+  system: StarSystem,
+  state: GameState,
+  fromId: string,
+  toId: string | undefined,
+): { state: GameState; text: string } {
+  const from = state.structures.find((s) => s.id === fromId);
+  if (!from) throw new Error(`没有这座建筑：${fromId}`);
+  if (!PIPE_SOURCE_KINDS.includes(from.kind)) throw new Error(pipeRuleText(from));
+  const label = BUILD_SPECS[from.kind].label;
+  if (toId === undefined) {
+    if (!from.pipesOut) return { state, text: `${fromId}（${label}）本来就没接出口管。` };
+    const next: StructureRecord = { ...from };
+    delete next.pipesOut;
+    return {
+      state: { ...state, structures: state.structures.map((s) => (s.id === fromId ? next : s)) },
+      text: `拆掉了 ${fromId}（${label}）的出口管。`,
+    };
+  }
+  assertPipeWiring(system, state, from, toId);
+  const next: StructureRecord = { ...from, pipesOut: toId };
+  return {
+    state: { ...state, structures: state.structures.map((s) => (s.id === fromId ? next : s)) },
+    text: `接好了：${fromId}（${label}）→ ${pipeTargetLabel(state, toId)}。`,
+  };
+}
+
+/** 一台设备的管路状态文案。 */
+export function pipeStatusText(system: StarSystem, state: GameState, from: StructureRecord): string {
+  const label = BUILD_SPECS[from.kind].label;
+  if (!PIPE_SOURCE_KINDS.includes(from.kind)) return `${from.id}（${label}）没有出口管。`;
+  if (from.kind === 'atmo_extractor' && (from.extractGas ?? 'oxygen') !== 'oxygen') {
+    return `${from.id}（${label}，抽${from.extractGas === 'ammonia' ? '氨' : '甲烷'}）不用接管路：产出进母舰货舱。`;
+  }
+  if (!from.pipesOut) {
+    return `${from.id}（${label}）还没接出口管——${pipeRuleText(from)}用 genesis_pipe 接上。`;
+  }
+  const to = from.pipesOut;
+  const km = to === PIPE_POD_TARGET ? Number.NaN : (() => {
+    const t = state.structures.find((s) => s.id === to);
+    return t ? pipeDistanceKm(system, state, from, t) : Number.NaN;
+  })();
+  const where = Number.isFinite(km) ? `（${km.toFixed(1)} km）` : '';
+  return `${from.id}（${label}）→ ${pipeTargetLabel(state, to)}${where}`;
+}
+
+/**
+ * 旧档迁移：给没接管的泵/净化器/抽氧提取器自动接一根。
+ * 先同站点，再按距离取最近的；泵优先接净化器，净化器/提取器优先接同站点的居所，其次仓库，最后着陆舱。
+ * 迁移是幂等的：已经有 `pipesOut` 的不动。
+ */
+export function migratePipes(system: StarSystem, state: GameState): { state: GameState; wired: number } {
+  let wired = 0;
+  const structures = state.structures.map((s) => {
+    if (s.pipesOut !== undefined) return s;
+    if (!PIPE_SOURCE_KINDS.includes(s.kind)) return s;
+    if (s.kind === 'atmo_extractor' && (s.extractGas ?? 'oxygen') !== 'oxygen') return s;
+    const allowed = pipeTargetsFor(s.kind);
+    const candidates = state.structures
+      .filter((t) => t.id !== s.id && t.planetIndex === s.planetIndex && allowed.includes(t.kind))
+      .map((t) => {
+        const km = pipeDistanceKm(system, state, s, t);
+        return { t, km, sameSite: t.siteKey === s.siteKey };
+      })
+      .filter((c) => Number.isFinite(c.km) && c.km <= PIPE_MAX_KM + 1e-9)
+      .sort((a, b) => Number(b.sameSite) - Number(a.sameSite) || a.km - b.km);
+    const chosen = candidates[0]?.t.id
+      ?? (allowed.includes(PIPE_POD_TARGET) && s.planetIndex === state.homePlanetIndex ? PIPE_POD_TARGET : undefined);
+    if (!chosen) return s;
+    wired += 1;
+    return { ...s, pipesOut: chosen };
+  });
+  return { state: wired > 0 ? { ...state, structures } : state, wired };
+}
+
 /**
  * 值班终端的接线校验：居所、仓库、站点都要在终端的 5 km 内，一座居所只能派一个班组。
  * 建终端（`buildStructure`）和改绑定（`relinkDuty`）共用这一套规则。
@@ -1832,6 +2058,14 @@ export function takeBagFromTerminal(state: GameState, terminalId: string, bagId?
 }
 
 /**
+ * `genesis_store` 的网格搬电 action 到引擎方向：`grid_in` 是电进电池（从电网取），
+ * `grid_out` 是电出电池（存进电网）。面板按钮与工具共用这一处判断，别再手写三元。
+ */
+export function gridTapDirection(action: 'grid_in' | 'grid_out'): 'in' | 'out' {
+  return action === 'grid_in' ? 'in' : 'out';
+}
+
+/**
  * 手动把电从电网搬进电池（`in`）或从电池打进电网（`out`）。
  * 每搬一次 10,000 kJ、花 0.1 母星时、10% 损耗（90% 留下），站在电塔 2,000 km 内才能申请。
  */export function transferGridEnergy(
@@ -1893,7 +2127,7 @@ export function energyCapOf(state: GameState): number {
   return batteryCapacityKj(state.upgrades.battery);
 }
 
-/** 人类按动能发电机：按火花塞等级给 5/15/30/50 kJ，0.5 秒冷却；电池满了就不再涨。Agent 调不到这个函数。 */
+/** 人类按动能发电机：按火花塞等级给 50/200/350/500 kJ，0.5 秒冷却；电池满了就不再涨。Agent 调不到这个函数。 */
 export function pressGenerator(state: GameState, nowMs: number): GameState {
   if (nowMs - state.lastGeneratorRealMs < GENERATOR_COOLDOWN_MS) {
     throw new Error('发电机还在冷却，半秒后再按。');
@@ -1903,13 +2137,88 @@ export function pressGenerator(state: GameState, nowMs: number): GameState {
   return { ...state, energyKj: Math.min(cap, state.energyKj + gain), lastGeneratorRealMs: nowMs };
 }
 
+/**
+ * 旧档修复：把「上一次结算时刻」夹回当前时间之前。
+ * 4.7.3 之前 waitFor 的时钟少了倍速除数，一次高倍速等待就能把 lastFloraHomeHours
+ * 顶到几万小时之后；那之后 advanceFlora 的 delta 恒为负、直接早退，作物永远不长。
+ * 夹回「现在」以后，下一 tick 的 delta 会从 0 开始重新累计。
+ */
+export function clampTimeAnchors(state: GameState, nowHome: number): { state: GameState; clamped: string[] } {
+  const keys = [
+    'lastCharterHomeHours',
+    'lastLowstockHomeHours',
+    'lastSettledHomeHours',
+    'lastFloraHomeHours',
+    'lastTerraHomeHours',
+    'lastScarHomeHours',
+    'lastIndustryHomeHours',
+    'lastIceHomeHours',
+    'lastAnimalHomeHours',
+    'lastArmsHomeHours',
+    'lastLifeHomeHours',
+    'lastGridHomeHours',
+    'lastSpectrometerHomeHours',
+    'lastLaborHomeHours',
+  ] as const;
+  const clamped: string[] = [];
+  let next = state;
+  for (const key of keys) {
+    const value = state[key];
+    if (typeof value === 'number' && Number.isFinite(value) && value > nowHome + 1e-6) {
+      next = { ...next, [key]: nowHome } as GameState;
+      clamped.push(key);
+    }
+  }
+  return { state: next, clamped };
+}
+
 /** 时间真的过了一点（部署设备要 0.1 母星时）：把创世时刻往前推，显示的时间就往后跳。 */
 export function advanceHomeHours(state: GameState, homeHours: number): GameState {
   if (!(homeHours > 0)) return state;
-  return { ...state, epochRealMs: state.epochRealMs - homeHours * realMsPerHomeHour(state) };
+  const realMs = homeHours * realMsPerHomeHour(state);
+  const next: GameState = { ...state, epochRealMs: state.epochRealMs - realMs };
+  // 等待是把「母星时」往前拨；移动的到达时刻是按现实毫秒记的。
+  // 不同步挪它，玩家在路上等一万年也到不了——等待与航行必须共用同一条时间轴。
+  if (next.transit) {
+    next.transit = { ...next.transit, arriveRealMs: next.transit.arriveRealMs - realMs, departRealMs: next.transit.departRealMs - realMs };
+  }
+  return next;
 }
 
-function spendEnergy(state: GameState, costKj: number, what: string): GameState {
+/** 现在能动用的能量：背包（蓄电池）+ 同一颗行星的电网。 */
+export function energyAvailable(state: GameState, planetIndex: number): number {
+  return state.energyKj + (state.grids[gridKeyFor(planetIndex)] ?? 0);
+}
+
+/**
+ * 付能量：先扣背包里的，不够再扣同一颗行星的电网。
+ * 手动转账（`genesis_store` 的 grid_in/grid_out）是另一条路，这里只负责「买东西」。
+ */
+export function payEnergy(state: GameState, planetIndex: number, costKj: number, what: string): GameState {
+  if (state.energyKj >= costKj) return { ...state, energyKj: round3(state.energyKj - costKj) };
+  const key = gridKeyFor(planetIndex);
+  const grid = state.grids[key] ?? 0;
+  const need = costKj - state.energyKj;
+  if (grid + 1e-9 < need) {
+    throw new Error(
+      `能量不够：${what}要 ${costKj.toLocaleString('en-US')} kJ，背包里有 ${Math.floor(state.energyKj).toLocaleString('en-US')} kJ，` +
+        `p${planetIndex} 的电网里有 ${Math.floor(grid).toLocaleString('en-US')} kJ——先发电，或把别处的电搬过来。`,
+    );
+  }
+  const left = grid - need;
+  const grids = { ...state.grids };
+  if (left <= 1e-9) delete grids[key];
+  else grids[key] = round3(left);
+  return { ...state, energyKj: 0, grids };
+}
+
+function shipPlanetIndex(state: GameState): number {
+  const key = state.location ? bodyKeyOf(state.location) : '';
+  return (key ? planetIndexOfKey(key) : null) ?? state.homePlanetIndex;
+}
+
+function spendEnergy(state: GameState, costKj: number, what: string, planetIndex?: number): GameState {
+  if (planetIndex !== undefined && state.energyKj < costKj) return payEnergy(state, planetIndex, costKj, what);
   if (state.energyKj < costKj) {
     throw new Error(`能量不够：${what}要 ${costKj.toLocaleString('en-US')} kJ，现在只有 ${Math.floor(state.energyKj).toLocaleString('en-US')} kJ。`);
   }
@@ -1929,7 +2238,7 @@ export function deployMonitor(system: StarSystem, state: GameState, nowMs: numbe
   sunBodyOfKey(system, state, target);
   if (state.monitors.includes(target)) throw new Error(`${displayName(state, target)}上已经有一台环境监测器了。`);
   const settled = settlePower(system, state, nowMs);
-  const paid = spendEnergy(settled, MONITOR_COST_KJ, '一台环境监测器');
+  const paid = spendEnergy(settled, MONITOR_COST_KJ, '一台环境监测器', planetIndexOfKey(target) ?? shipPlanetIndex(state));
   return advanceHomeHours(
     { ...paid, monitors: [...paid.monitors, target] },
     DEVICE_TIME_COST_HOME_HOURS,
@@ -1944,7 +2253,7 @@ export function deployCounter(system: StarSystem, state: GameState, nowMs: numbe
   sunBodyOfKey(system, state, target);
   if (state.counters.includes(target)) throw new Error(`${displayName(state, target)}上已经有一台凌日计数器了。`);
   const settled = settlePower(system, state, nowMs);
-  const paid = spendEnergy(settled, COUNTER_COST_KJ, '一台凌日计数器');
+  const paid = spendEnergy(settled, COUNTER_COST_KJ, '一台凌日计数器', planetIndexOfKey(target) ?? shipPlanetIndex(state));
   return advanceHomeHours(
     { ...paid, counters: [...paid.counters, target] },
     DEVICE_TIME_COST_HOME_HOURS,
@@ -2173,7 +2482,10 @@ export function harvestAt(system: StarSystem, state: GameState, siteKey: string,
   // 收成按养分因子打折：缺肥只减产，不会让苗死掉（见 flora.ts 的 advancePlant）。
   const feed = site ? nutrientFactor(plant, { ...PLANTER_CLIMATE, nutrients: site.nutrients }) : 1;
   const result = harvestPlant(plant, fertility, feed);
+  // 进背包的总量：主产物 + 干生物质（resource 本身是生物质时只算一次）。
   const gained = round2(result.biomassKg + (result.resource === 'biomass' ? 0 : result.resourceKg));
+  // 从地里拿走的干重只有一份：养分按它扣，不按两份。
+  const drawn = result.biomassKg;
   if (gained > 0) ensureInventoryRoom(state, gained);
   const nextList = result.plant ? list.map((p) => (p.id === plantId ? result.plant! : p)) : list.filter((p) => p.id !== plantId);
   const inventory = { ...state.inventory };
@@ -2184,9 +2496,9 @@ export function harvestAt(system: StarSystem, state: GameState, siteKey: string,
     inventory.biomass = round2((inventory.biomass ?? 0) + result.biomassKg);
   }
   const sites = site
-    ? state.sites.map((s) => (s.key === siteKey ? { ...s, nutrients: removeNutrients(s.nutrients, gained) } : s))
+    ? state.sites.map((s) => (s.key === siteKey ? { ...s, nutrients: removeNutrients(s.nutrients, drawn) } : s))
     : state.sites;
-  const shortage = site && gained > 0 ? shortageNote(site.nutrients, removeNutrients(site.nutrients, gained)) : '';
+  const shortage = site && drawn > 0 ? shortageNote(site.nutrients, removeNutrients(site.nutrients, drawn)) : '';
   return {
     state: { ...state, plants: { ...state.plants, [siteKey]: nextList }, inventory, sites },
     text: `${result.text}${result.resource !== 'biomass' && result.resourceKg > 0 ? `另得 ${result.resourceKg} kg${RESOURCE_LABELS[result.resource]}。` : ''}${shortage}`,
@@ -2613,6 +2925,17 @@ export const LODGE_COMFORT_C = { min: 12, max: 26 } as const;
 export const S2_ENGINE_MAX = 4;
 export const S2_COMPUTE_PER_HOUR = 2;
 export const S2_KJ_PER_COMPUTE = 20_000;
+/* 科技 ·【云超算】：把算力租给星际商人 */
+export const CLOUD_COST_KJ = 600_000;
+export const CLOUD_TUNGSTEN = 40;
+export const CLOUD_HOME_HOURS = 4;
+export const CLOUD_KJ_PER_HOUR = 1_500;
+/** 云超算要有人看着才租得出去：在册员工至少这么多。 */
+export const CLOUD_STAFF_NEEDED = 4;
+/** 一颗行星最多两座（算力租约按座出租，免得一星堆满）。 */
+export const CLOUD_MAX_PER_PLANET = 2;
+/** 每座每小时最多租出去这么多点算力。 */
+export const CLOUD_COMPUTE_PER_HOUR = 4;
 export const VISITOR_LODGE_COST_KJ = 60_000;
 export const VISITOR_LODGE_TUNGSTEN = 4;
 export const VISITOR_LODGE_HOME_HOURS = 1;
@@ -2666,7 +2989,8 @@ export const DEFAULT_SPEED = 1;
 export const SHIP_POD_ID = 'pod';
 export const POD_STOCK = { biomass: 40, water_drink: 160, oxygen: 24 } as const;
 /** 补给掉到初始量的这个比例以下，提醒一次。 */
-export const POD_ALERT_FRACTION = 0.25;
+/** 着陆舱的警戒线：还能撑这么多母星时就开始提醒（大约两天）。 */
+export const POD_WARN_HOME_HOURS = 48;
 
 /** 电网：容量 = 本星每小时产能 × 24，最少 100,000、最多 2,000,000。 */
 export const GRID_CAP_HOURS = 24;
@@ -2684,7 +3008,12 @@ export const GRID_LOSS_FACTOR = 0.9;
 export const ENERGY_BLOCK_KJ = 5_000;
 export const ENERGY_BLOCK_CREDITS = 120;
 /** 商人卖的钨：700 信用点/份，每天 5 份；商人不回收钨。 */
-export const TUNGSTEN_PRICE_CREDITS = 700;export const DRONE_KJ_PER_KG = 100;
+export const TUNGSTEN_PRICE_CREDITS = 700;
+/** 商人卖的活性炭与干粮：按公斤、信用点结账。定价高于收购价，别让玩家靠来回倒手赚钱。 */
+export const CHARCOAL_PRICE_CREDITS = 20;
+export const DRY_FOOD_PRICE_CREDITS = 70;
+/** 这两种「补给」每天各能买多少公斤（再乘望远镜等级的限额系数）。 */
+export const SUPPLY_KG_PER_DAY = 20;export const DRONE_KJ_PER_KG = 100;
 export const ROCKET_CAPACITY_KG = 250;
 export const ROCKET_COST_KJ = 500_000;
 
@@ -3011,11 +3340,12 @@ export function buyChart(
   };
 }
 
-/** 商人卖的两种「大宗零件」：能量块与钨。都得按望远镜等级的营业窗口与日限额买。 */
+/** 商人卖的几样「大宗货」：能量块、钨，以及按公斤称的活性炭与干粮。都得按望远镜等级的营业窗口与日限额买。 */
 export function buyMerchandise(
   state: GameState,
-  good: 'energy' | 'tungsten',
+  good: 'energy' | 'tungsten' | 'charcoal' | 'dry_food',
   nowMs: number,
+  kg = 1,
 ): { state: GameState; text: string } {
   const hours = nowPlanetHours(state, nowMs);
   const level = state.upgrades.telescope;
@@ -3025,6 +3355,30 @@ export function buyMerchandise(
   const key = `buy:${good}`;
   const bought = daily.bought[key] ?? 0;
   const factor = telescopeLimitFactor(level);
+
+  if (good === 'charcoal' || good === 'dry_food') {
+    const label = good === 'charcoal' ? '活性炭' : '干粮';
+    const unit = good === 'charcoal' ? CHARCOAL_PRICE_CREDITS : DRY_FOOD_PRICE_CREDITS;
+    const limit = Math.max(1, Math.round(SUPPLY_KG_PER_DAY * factor));
+    const room = limit - bought;
+    if (room < 0.5) throw new Error(`今天的【${label}】买满了（每天 ${limit} kg）。`);
+    const want = round3(Math.max(0.5, Math.min(kg, room)));
+    const price = Math.round(want * unit);
+    if (state.credits < price) {
+      throw new Error(
+        `信用点不够：${want} kg【${label}】要 ${price} 信用点（${unit}/kg），现在只有 ${state.credits}。`,
+      );
+    }
+    return {
+      state: {
+        ...state,
+        credits: state.credits - price,
+        inventory: { ...state.inventory, [good]: round3((state.inventory[good] ?? 0) + want) },
+        daily: { ...daily, bought: { ...daily.bought, [key]: round3(bought + want) } },
+      },
+      text: `买了 ${want} kg【${label}】，花了 ${price} 信用点（${unit}/kg，商人直接送到你背包里）。`,
+    };
+  }
 
   if (good === 'energy') {
     const limit = Math.max(1, Math.round(20 * factor));
@@ -3085,8 +3439,8 @@ export function blueprintsCard(state: GameState, nowMs = Date.now()): Blueprints
   else {
     const queue = buildQueueBlocked(state, nowMs);
     if (queue) blockers.push(queue);
-    if (state.energyKj < BLUEPRINTS_COST_KJ) {
-      blockers.push(`能量不够：要 ${BLUEPRINTS_COST_KJ.toLocaleString('en-US')} kJ。`);
+    if (energyAvailable(state, shipPlanetIndex(state)) < BLUEPRINTS_COST_KJ) {
+      blockers.push(`能量不够：要 ${BLUEPRINTS_COST_KJ.toLocaleString('en-US')} kJ（背包加电网）。`);
     }
     for (const m of materials) {
       if (m.have < m.need) blockers.push(`${m.label}不够：要 ${m.need}，现在 ${round3(m.have)}。`);
@@ -3111,8 +3465,8 @@ export function beginBlueprintsUpgrade(state: GameState, nowMs: number): { state
   for (const m of card.materials) {
     if (m.have < m.need) throw new Error(`${m.label}不够：要 ${m.need}，现在 ${round3(m.have)}。`);
   }
-  if (state.energyKj < BLUEPRINTS_COST_KJ) {
-    throw new Error(`能量不够：蓝图优化要 ${BLUEPRINTS_COST_KJ.toLocaleString('en-US')} kJ。`);
+  if (energyAvailable(state, shipPlanetIndex(state)) < BLUEPRINTS_COST_KJ) {
+    throw new Error(`能量不够：蓝图优化要 ${BLUEPRINTS_COST_KJ.toLocaleString('en-US')} kJ（背包加电网）。`);
   }
   const nowHome = nowPlanetHours(state, nowMs);
   const pending: PendingBuild = {
@@ -3129,8 +3483,7 @@ export function beginBlueprintsUpgrade(state: GameState, nowMs: number): { state
   else delete inventory.fiber;
   return {
     state: {
-      ...state,
-      energyKj: state.energyKj - BLUEPRINTS_COST_KJ,
+      ...payEnergy(state, shipPlanetIndex(state), BLUEPRINTS_COST_KJ, '蓝图优化'),
       tungsten: state.tungsten - BLUEPRINTS_TUNGSTEN,
       inventory,
       builds: [...state.builds, pending],
@@ -3158,8 +3511,8 @@ export function spectrometerCard(state: GameState, nowMs = Date.now()): Spectrom
   else {
     const queue = buildQueueBlocked(state, nowMs);
     if (queue) blockers.push(queue);
-    if (state.energyKj < SPECTROMETER_COST_KJ) {
-      blockers.push(`能量不够：要 ${SPECTROMETER_COST_KJ.toLocaleString('en-US')} kJ。`);
+    if (energyAvailable(state, shipPlanetIndex(state)) < SPECTROMETER_COST_KJ) {
+      blockers.push(`能量不够：要 ${SPECTROMETER_COST_KJ.toLocaleString('en-US')} kJ（背包加电网）。`);
     }
     for (const m of materials) {
       if (m.have < m.need) blockers.push(`${m.label}不够：要 ${m.need}，现在 ${round3(m.have)}。`);
@@ -3184,8 +3537,8 @@ export function beginSpectrometerUpgrade(state: GameState, nowMs: number): { sta
   for (const m of card.materials) {
     if (m.have < m.need) throw new Error(`${m.label}不够：要 ${m.need}，现在 ${round3(m.have)}。`);
   }
-  if (state.energyKj < SPECTROMETER_COST_KJ) {
-    throw new Error(`能量不够：质谱仪要 ${SPECTROMETER_COST_KJ.toLocaleString('en-US')} kJ。`);
+  if (energyAvailable(state, shipPlanetIndex(state)) < SPECTROMETER_COST_KJ) {
+    throw new Error(`能量不够：质谱仪要 ${SPECTROMETER_COST_KJ.toLocaleString('en-US')} kJ（背包加电网）。`);
   }
   const nowHome = nowPlanetHours(state, nowMs);
   const pending: PendingBuild = {
@@ -3198,8 +3551,7 @@ export function beginSpectrometerUpgrade(state: GameState, nowMs: number): { sta
   };
   return {
     state: {
-      ...state,
-      energyKj: state.energyKj - SPECTROMETER_COST_KJ,
+      ...payEnergy(state, shipPlanetIndex(state), SPECTROMETER_COST_KJ, '质谱仪'),
       tungsten: state.tungsten - SPECTROMETER_TUNGSTEN,
       builds: [...state.builds, pending],
     },
@@ -3407,7 +3759,10 @@ export interface HabitatStatus {
   siteKey: string;
   awake: number;
   dormant: number;
+  /** 总粮，按新鲜当量算（新鲜 + 干粮 × 1.67）。 */
   food: number;
+  /** 其中干粮占多少 kg。 */
+  dryFood: number;
   water: number;
   oxygen: number;
   hoursLeft: number;
@@ -3420,17 +3775,19 @@ export function habitatStatus(state: GameState): HabitatStatus[] {
       const store = state.stores[s.id] ?? {};
       const siteStore = state.siteStores[s.siteKey] ?? {};
       const food = (store.biomass ?? 0) + (siteStore.biomass ?? 0);
+      const dryFood = (store.dry_food ?? 0) + (siteStore.dry_food ?? 0);
       const water = (store.water_drink ?? 0) + (siteStore.water_drink ?? 0);
       const oxygen = (store.oxygen ?? 0) + (siteStore.oxygen ?? 0);
       const awake = s.awake ?? 0;
       const dormant = 0;
       const per = lifeDemand(awake, dormant, 1);
+      const after = food + dryFood * DRY_FOOD_EQUIV_KG;
       const hours = Math.min(
-        per.food > 0 ? food / per.food : Infinity,
+        per.food > 0 ? after / per.food : Infinity,
         per.water > 0 ? water / per.water : Infinity,
         per.oxygen > 0 ? oxygen / per.oxygen : Infinity,
       );
-      return { id: s.id, siteKey: s.siteKey, awake, dormant, food: round3(food), water: round3(water), oxygen: round3(oxygen), hoursLeft: Number.isFinite(hours) ? Math.round(hours * 10) / 10 : 0 };
+      return { id: s.id, siteKey: s.siteKey, awake, dormant, food: round3(after), dryFood: round3(dryFood), water: round3(water), oxygen: round3(oxygen), hoursLeft: Number.isFinite(hours) ? Math.round(hours * 10) / 10 : 0 };
     });
 }
 
@@ -3471,48 +3828,146 @@ export function populationStatus(state: GameState): PopulationStatus {
 }
 
 export interface ShipSupplyStatus {
-  /** 着陆舱里还剩多少：干粮 kg、饮用水 L、氧气 kg。 */
+  /** 总粮，按新鲜当量算（新鲜 + 干粮 × 1.67）。 */
   food: number;
+  /** 其中干粮占多少 kg（看构成用）。 */
+  dryFood: number;
   water: number;
   oxygen: number;
   /** 还在休眠、按 20% 消耗算的人。 */
   sleepers: number;
   /** 按当前人数，最先见底的那样还能撑多少母星时；没人在睡就是 null。 */
   hoursLeft: number | null;
+  /** 最先见底的是哪一样（food / water / oxygen）；没人在睡就是 null。 */
+  limiting: PodLimit | null;
+  /** 警戒线：还能撑这么多母星时就开始提醒（面板照着显示，不用各自写死）。 */
+  warnHours: number;
+  /** 着陆舱累计断供了多少母星时。 */
+  cryoShortHours: number;
+  /** 已经攒下的休眠损耗层数（0–5）。 */
+  debtLayers: number;
+  /** 现在叫醒一批（最多 20 人）要先补的粮、水、氧；没人在睡时是 0。 */
+  reviveFood: number;
+  reviveWater: number;
+  reviveOxygen: number;
 }
 
 /** 着陆舱的补给和「还能撑多久」。没人在睡时 hoursLeft 为 null（不存在倒计时）。 */
-/** 着陆舱能装多少：干粮 kg、饮用水 L、氧气 kg。舱是容器，但只认这三样。 */
+/** 着陆舱能装多少：口粮 kg、干粮 kg、饮用水 L、氧气 kg。舱是容器，但只认这几样。 */
 export const POD_CAPACITY: Record<string, number> = {
   biomass: POD_STOCK.biomass,
+  dry_food: POD_STOCK.biomass * DRIED_FOOD_RATIO,
   water_drink: POD_STOCK.water_drink,
   oxygen: POD_STOCK.oxygen,
 };
+
+/**
+ * 给玩家看氧气的单位是升（1 个标准大气压下的气体体积，1 kg ≈ 700 L）。
+ * 换算在 `units.ts`，存档里仍按 kg 存——换成升要升 schema，不值当。
+ */
+export { O2_LITERS_PER_KG, oxygenLiters, POD_LIMIT_LABELS } from './units.ts';
+
+/** 干粮按「新鲜食物当量」折算：1 kg 干粮 = 1/0.6 kg 新鲜。 */
+export const DRY_FOOD_EQUIV_KG = 1 / DRIED_FOOD_RATIO;
+
+/**
+ * 吃粮：先吃新鲜生物质（反正会烂），不够再吃干粮。
+ * 返回吃到的「新鲜当量」kg，调用方拿它跟 lifeDemand 的 food 比。
+ */
+function eatFood(pull: (resource: string, want: number) => number, need: number): number {
+  if (need <= 0) return 0;
+  const fresh = pull('biomass', need);
+  const rest = Math.max(0, need - fresh);
+  if (rest <= 1e-9) return fresh;
+  const dry = pull('dry_food', round3(rest * DRIED_FOOD_RATIO));
+  return fresh + dry * DRY_FOOD_EQUIV_KG;
+}
+
+/** 补给里最先见底的那样。 */
+export type PodLimit = 'food' | 'water' | 'oxygen';
+
+/** 这些补给按当前睡着的人数还能撑多少母星时，以及是哪一样先用完。 */
+function podSupplyLeft(
+  store: Record<string, number>,
+  sleepers: number,
+): { hours: number; limiting: PodLimit } | null {
+  if (sleepers <= 0) return null;
+  const rate = lifeDemand(0, sleepers, 1);
+  const foodEq = (store.biomass ?? 0) + (store.dry_food ?? 0) * DRY_FOOD_EQUIV_KG;
+  const rows: Array<[PodLimit, number, number]> = [
+    ['food', foodEq, rate.food],
+    ['water', store.water_drink ?? 0, rate.water],
+    ['oxygen', store.oxygen ?? 0, rate.oxygen],
+  ];
+  let best: { hours: number; limiting: PodLimit } | null = null;
+  for (const [key, have, per] of rows) {
+    const hours = per > 0 ? have / per : Number.POSITIVE_INFINITY;
+    if (best === null || hours < best.hours) best = { hours, limiting: key };
+  }
+  if (best === null) return null;
+  return { hours: Math.max(0, Math.floor(best.hours + 1e-9)), limiting: best.limiting };
+}
+
+/** 这些补给按当前睡着的人数还能撑多少母星时（取最先见底的那样）。 */
+function podHoursLeft(store: Record<string, number>, sleepers: number): number | null {
+  return podSupplyLeft(store, sleepers)?.hours ?? null;
+}
 
 export function shipSupplyStatus(state: GameState): ShipSupplyStatus {
   const store = state.stores[SHIP_POD_ID] ?? {};
   const sleepers = sleepersOf(state);
   const food = round3(store.biomass ?? 0);
+  const dryFood = round3(store.dry_food ?? 0);
   const water = round3(store.water_drink ?? 0);
   const oxygen = round3(store.oxygen ?? 0);
-  let hoursLeft: number | null = null;
-  if (sleepers > 0) {
-    const rate = lifeDemand(0, sleepers, 1);
-    const hoursOf = (have: number, per: number) => (per > 0 ? have / per : Number.POSITIVE_INFINITY);
-    hoursLeft = Math.floor(
-      Math.min(hoursOf(food, rate.food), hoursOf(water, rate.water), hoursOf(oxygen, rate.oxygen)),
-    );
-  }
-  return { food, water, oxygen, sleepers, hoursLeft };
+  const foodEq = food + dryFood * DRY_FOOD_EQUIV_KG;
+  const left = podSupplyLeft(store, sleepers);
+  const hoursLeft = left?.hours ?? null;
+  return {
+    food: round3(foodEq),
+    dryFood,
+    water,
+    oxygen,
+    sleepers,
+    hoursLeft,
+    limiting: left?.limiting ?? null,
+    warnHours: POD_WARN_HOME_HOURS,
+    cryoShortHours: round3(state.cryoShortHours ?? 0),
+    debtLayers: cryoDebtLayers(state),
+    reviveFood: sleepers > 0 ? reviveDemand(state, PEOPLE_PER_HABITAT).food : 0,
+    reviveWater: sleepers > 0 ? reviveDemand(state, PEOPLE_PER_HABITAT).water : 0,
+    reviveOxygen: sleepers > 0 ? reviveDemand(state, PEOPLE_PER_HABITAT).oxygen : 0,
+  };
 }
 
-/** 着陆舱里最紧的那样还剩初始量的几成（用来判断要不要提醒）。 */
-function podTightestFraction(store: Record<string, number>): number {
-  return Math.min(
-    (store.biomass ?? 0) / POD_STOCK.biomass,
-    (store.water_drink ?? 0) / POD_STOCK.water_drink,
-    (store.oxygen ?? 0) / POD_STOCK.oxygen,
-  );
+/** 休眠损耗已经攒到第几层：宽限期内是 0，之后每 24 小时一层，最多 CRYO_DEBT_MAX_LAYERS 层。 */
+export function cryoDebtLayers(state: GameState): number {
+  const short = state.cryoShortHours ?? 0;
+  if (short <= CRYO_GRACE_HOME_HOURS) return 0;
+  return Math.min(CRYO_DEBT_MAX_LAYERS, Math.floor((short - CRYO_GRACE_HOME_HOURS) / CRYO_DEBT_HOME_HOURS));
+}
+
+/** 叫醒 people 个人要付的东西：先留 CRYO_REVIVE_BUFFER_HOURS 小时的补给，再按层补亏空。 */
+export interface ReviveDemand {
+  /** 已经攒下的休眠损耗层数（0–5）。 */
+  layers: number;
+  /** 干生物质，kg。 */
+  food: number;
+  /** 饮用水，L。 */
+  water: number;
+  /** 氧气，kg。 */
+  oxygen: number;
+}
+
+export function reviveDemand(state: GameState, people: number): ReviveDemand {
+  const layers = cryoDebtLayers(state);
+  const buffer = lifeDemand(0, Math.max(0, people), CRYO_REVIVE_BUFFER_HOURS);
+  return {
+    layers,
+    food: round3(buffer.food + people * layers * CRYO_REVIVE_PER_LAYER.food),
+    water: round3(buffer.water + people * layers * CRYO_REVIVE_PER_LAYER.water),
+    oxygen: round3(buffer.oxygen + people * layers * CRYO_REVIVE_PER_LAYER.oxygen),
+  };
 }
 
 /** 盖建筑：温室核心（罩站点）、群系改变器（改一格的群系）、水泵（补水）、
@@ -3592,6 +4047,15 @@ function podTightestFraction(store: Record<string, number>): number {
       state.structures.some((s) => s.kind === 'rectifier' && s.planetIndex === site.planetIndex) ||
       state.builds.some((b) => b.kind === 'rectifier' && b.planetIndex === site.planetIndex);
     if (exists) throw new Error(`这颗行星已经有【整流电塔】了（${home}），一颗星只能有一座。`);
+  }
+  if (kind === 'cloud_cluster') {
+    const home = `p${site.planetIndex}`;
+    const count =
+      state.structures.filter((s) => s.kind === 'cloud_cluster' && s.planetIndex === site.planetIndex).length +
+      state.builds.filter((b) => b.kind === 'cloud_cluster' && b.planetIndex === site.planetIndex).length;
+    if (count >= CLOUD_MAX_PER_PLANET) {
+      throw new Error(`这颗行星（${home}）已经有 ${CLOUD_MAX_PER_PLANET} 座【云超算】了：租约按座签，一颗星最多 ${CLOUD_MAX_PER_PLANET} 座。`);
+    }
   }
   if (kind === 'miner') {
     const surface = planet.surface;
@@ -3714,8 +4178,11 @@ function podTightestFraction(store: Record<string, number>): number {
       `钨不够：${spec.label}要 ${tungstenCost} 份，你现在只有 ${state.tungsten} 份（去山上挖，或者找商人用信用点买）。`,
     );
   }
-  if (state.energyKj < spec.costKj) {
-    throw new Error(`能量不够：${spec.label}要 ${spec.costKj} kJ，现在只有 ${Math.floor(state.energyKj)} kJ。`);
+  const spendable = energyAvailable(state, site.planetIndex);
+  if (spendable + 1e-9 < spec.costKj) {
+    throw new Error(
+      `能量不够：${spec.label}要 ${spec.costKj.toLocaleString('en-US')} kJ，背包加 p${site.planetIndex} 的电网一共只有 ${Math.floor(spendable).toLocaleString('en-US')} kJ。`,
+    );
   }
   const nowHome = nowPlanetHours(state, nowMs);
   const pending: PendingBuild = {
@@ -3748,8 +4215,7 @@ function podTightestFraction(store: Record<string, number>): number {
     paidInventory = next;
   }
   const spentKj = {
-    ...state,
-    energyKj: state.energyKj - spec.costKj,
+    ...payEnergy(state, site.planetIndex, spec.costKj, spec.label),
     tungsten: state.tungsten - tungstenCost,
     inventory: paidInventory,
   };
@@ -3893,6 +4359,19 @@ export function settleBuilds(
   return { state: { ...state, builds: rest, structures: [...state.structures, ...records], upgrades }, events };
 }
 
+/** 封装器是容器，但只收自己的料与成品——别的东西倒不进去。 */
+export const SEALER_STORE_RESOURCES: readonly string[] = [
+  'biomass',
+  'dry_food',
+  'oxygen',
+  'o2_bottle',
+  'ammonia_liquid',
+  'canned_ammonia',
+];
+
+/** 炭化炉也是容器，但只收自己的料与成品——别的东西倒不进去。 */
+export const KILN_STORE_RESOURCES: readonly string[] = ['biomass', 'charcoal', 'ash'];
+
 /** 各种建筑的容量（仓库 1000 kg、冷库 200 kg、惰性气体室 120 kg、火箭 250 kg；其余不是容器）。 */
 export function storeCapacityKg(structure: StructureRecord, resource?: string): number {
   if (structure.kind === 'feed_trough') return TROUGH_CAPACITY_KG;
@@ -3900,14 +4379,26 @@ export function storeCapacityKg(structure: StructureRecord, resource?: string): 
   if (structure.kind === 'cold_store') return COLD_STORE_CAPACITY_KG;
   if (structure.kind === 'inert_room') return INERT_ROOM_CAPACITY_KG;
   if (structure.kind === 'rocket') return ROCKET_CAPACITY_KG;
+  if (structure.kind === 'kiln') {
+    if (!resource) return KILN_CAPACITY_KG;
+    return KILN_STORE_RESOURCES.includes(resource) ? KILN_CAPACITY_KG : 0;
+  }
+  if (structure.kind === 'sealer') {
+    if (!resource) return SEALER_CAPACITY_KG;
+    return SEALER_STORE_RESOURCES.includes(resource) ? SEALER_CAPACITY_KG : 0;
+  }
+  // 净化器的原水缓冲：泵把水打进这个内仓，它再从里面取水净化；别的东西不进。
+  if (structure.kind === 'purifier') return resource === undefined || resource === 'water' ? PIPE_BUFFER_KG : 0;
   // 交易终端是「收货口」，不是仓库：只有一小块缓冲，等着商人来拉、或者无人机来搬。
   if (structure.kind === 'terminal') return TERMINAL_BUFFER_KG;
   // 空天母舰的货舱；火力发电站的灰仓也算一个容器（装的是草木灰）。
   if (structure.kind === 'carrier') return CARRIER_HOLD_KG;
   if (structure.kind === 'fire') return FIRE_ASH_CAP_KG;
   if (structure.kind === 'habitat') {
-    if (!resource) return HABITAT_CAP.food + HABITAT_CAP.water + HABITAT_CAP.oxygen;
+    const foodCap = HABITAT_CAP.food + HABITAT_CAP.food * DRIED_FOOD_RATIO;
+    if (!resource) return foodCap + HABITAT_CAP.water + HABITAT_CAP.oxygen;
     if (resource === 'biomass') return HABITAT_CAP.food;
+    if (resource === 'dry_food') return HABITAT_CAP.food * DRIED_FOOD_RATIO;
     if (resource === 'water_drink') return HABITAT_CAP.water;
     if (resource === 'oxygen') return HABITAT_CAP.oxygen;
     if (resource === 'o2_bottle') return Math.round(HABITAT_CAP.oxygen / O2_PER_BOTTLE);
@@ -4074,9 +4565,9 @@ export function beginMobilityRepair(state: GameState, nowMs: number): { state: G
       `材料不够：${missing.map((m) => `${m.name}要 ${m.needKg} kg，现在只有 ${m.haveKg} kg`).join('；')}。`,
     );
   }
-  if (state.energyKj < MOBILITY_CORE_COST_KJ) {
+  if (energyAvailable(state, shipPlanetIndex(state)) < MOBILITY_CORE_COST_KJ) {
     throw new Error(
-      `能量不够：机动核心要 ${MOBILITY_CORE_COST_KJ} kJ，现在只有 ${Math.floor(state.energyKj)} kJ。`,
+      `能量不够：机动核心要 ${MOBILITY_CORE_COST_KJ} kJ，背包加电网只有 ${Math.floor(energyAvailable(state, shipPlanetIndex(state)))} kJ。`,
     );
   }
   const inventory = { ...state.inventory };
@@ -4094,7 +4585,7 @@ export function beginMobilityRepair(state: GameState, nowMs: number): { state: G
   };
   const realHours = (MOBILITY_CORE_HOME_HOURS * state.msPerPlanetHour) / REAL_MS_PER_HOUR;
   return {
-    state: { ...state, energyKj: state.energyKj - MOBILITY_CORE_COST_KJ, inventory, builds: [...state.builds, pending] },
+    state: { ...payEnergy(state, shipPlanetIndex(state), MOBILITY_CORE_COST_KJ, '机动核心'), inventory, builds: [...state.builds, pending] },
     text:
       `开工了：修复机动核心。花掉 ${MOBILITY_CORE_COST_KJ} kJ 和 ` +
       `${lines.map((m) => `${m.name} ${m.needKg} kg`).join('、')}，` +
@@ -4143,7 +4634,8 @@ export function telescopeCard(state: GameState, nowMs: number = Date.now()): Tel
   if (next) {
     const queueMsg = buildQueueBlocked(state, nowMs);
     if (queueMsg) blockers.push(queueMsg);
-    if (state.energyKj < next.costKj) blockers.push(`能量不够：要 ${next.costKj} kJ，现在 ${Math.floor(state.energyKj)} kJ。`);
+    const spendable = energyAvailable(state, shipPlanetIndex(state));
+    if (spendable < next.costKj) blockers.push(`能量不够：要 ${next.costKj} kJ，背包加电网只有 ${Math.floor(spendable)} kJ。`);
     for (const m of materials) {
       if (m.haveKg + 1e-9 < m.needKg) blockers.push(`材料不够：${m.name}要 ${m.needKg} kg，现在 ${m.haveKg} kg。`);
     }
@@ -4171,8 +4663,8 @@ export function beginTelescopeUpgrade(state: GameState, nowMs: number): { state:
   if (missing.length > 0) {
     throw new Error(`材料不够：${missing.map((m) => `${m.name}要 ${m.needKg} kg，现在只有 ${m.haveKg} kg`).join('；')}。`);
   }
-  if (state.energyKj < spec.costKj) {
-    throw new Error(`能量不够：修到 lv${spec.level} 要 ${spec.costKj} kJ，现在只有 ${Math.floor(state.energyKj)} kJ。`);
+  if (energyAvailable(state, shipPlanetIndex(state)) + 1e-9 < spec.costKj) {
+    throw new Error(`能量不够：修到 lv${spec.level} 要 ${spec.costKj} kJ，背包加电网只有 ${Math.floor(energyAvailable(state, shipPlanetIndex(state)))} kJ。`);
   }
   const inventory = { ...state.inventory };
   for (const [id, need] of Object.entries(spec.materials)) {
@@ -4189,7 +4681,7 @@ export function beginTelescopeUpgrade(state: GameState, nowMs: number): { state:
   };
   const realHours = (spec.homeHours * state.msPerPlanetHour) / REAL_MS_PER_HOUR;
   return {
-    state: { ...state, energyKj: state.energyKj - spec.costKj, inventory, builds: [...state.builds, pending] },
+    state: { ...payEnergy(state, shipPlanetIndex(state), spec.costKj, '升级工程'), inventory, builds: [...state.builds, pending] },
     text:
       `开工了：射电望远镜阵列 lv${spec.level - 1} → lv${spec.level}。花掉 ${spec.costKj} kJ 和 ` +
       `${lines.map((m) => `${m.name} ${m.needKg} kg`).join('、')}，` +
@@ -4228,7 +4720,8 @@ export function sparkPlugCard(state: GameState, nowMs: number = Date.now()): Spa
   if (next) {
     const queueMsg = buildQueueBlocked(state, nowMs);
     if (queueMsg) blockers.push(queueMsg);
-    if (state.energyKj < next.costKj) blockers.push(`能量不够：要 ${next.costKj} kJ，现在 ${Math.floor(state.energyKj)} kJ。`);
+    const spendable = energyAvailable(state, shipPlanetIndex(state));
+    if (spendable < next.costKj) blockers.push(`能量不够：要 ${next.costKj} kJ，背包加电网只有 ${Math.floor(spendable)} kJ。`);
     for (const m of materials) {
       if (m.haveKg + 1e-9 < m.needKg) blockers.push(`材料不够：${m.name}要 ${m.needKg} kg，现在 ${m.haveKg} kg。`);
     }
@@ -4255,8 +4748,8 @@ export function beginSparkPlugUpgrade(state: GameState, nowMs: number): { state:
   if (missing.length > 0) {
     throw new Error(`材料不够：${missing.map((m) => `${m.name}要 ${m.needKg} kg，现在只有 ${m.haveKg} kg`).join('；')}。`);
   }
-  if (state.energyKj < spec.costKj) {
-    throw new Error(`能量不够：修火花塞到 lv${spec.level} 要 ${spec.costKj} kJ，现在只有 ${Math.floor(state.energyKj)} kJ。`);
+  if (energyAvailable(state, shipPlanetIndex(state)) + 1e-9 < spec.costKj) {
+    throw new Error(`能量不够：修火花塞到 lv${spec.level} 要 ${spec.costKj} kJ，背包加电网只有 ${Math.floor(energyAvailable(state, shipPlanetIndex(state)))} kJ。`);
   }
   const inventory = { ...state.inventory };
   for (const [id, need] of Object.entries(spec.materials)) {
@@ -4273,7 +4766,7 @@ export function beginSparkPlugUpgrade(state: GameState, nowMs: number): { state:
   };
   const realHours = (spec.homeHours * state.msPerPlanetHour) / REAL_MS_PER_HOUR;
   return {
-    state: { ...state, energyKj: state.energyKj - spec.costKj, inventory, builds: [...state.builds, pending] },
+    state: { ...payEnergy(state, shipPlanetIndex(state), spec.costKj, '升级工程'), inventory, builds: [...state.builds, pending] },
     text:
       `开工了：火花塞 lv${spec.level - 1} → lv${spec.level}。花掉 ${spec.costKj} kJ` +
       `${lines.length > 0 ? ` 和 ${lines.map((m) => `${m.name} ${m.needKg} kg`).join('、')}` : ''}，` +
@@ -4299,7 +4792,8 @@ export function batteryCard(state: GameState, nowMs: number = Date.now()): Batte
   if (next) {
     const queueMsg = buildQueueBlocked(state, nowMs);
     if (queueMsg) blockers.push(queueMsg);
-    if (state.energyKj < next.costKj) blockers.push(`能量不够：要 ${next.costKj} kJ，现在 ${Math.floor(state.energyKj)} kJ。`);
+    const spendable = energyAvailable(state, shipPlanetIndex(state));
+    if (spendable < next.costKj) blockers.push(`能量不够：要 ${next.costKj} kJ，背包加电网只有 ${Math.floor(spendable)} kJ。`);
     for (const m of materials) {
       if (m.haveKg + 1e-9 < m.needKg) blockers.push(`材料不够：${m.name}要 ${m.needKg} kg，现在 ${m.haveKg} kg。`);
     }
@@ -4326,8 +4820,8 @@ export function beginBatteryUpgrade(state: GameState, nowMs: number): { state: G
   if (missing.length > 0) {
     throw new Error(`材料不够：${missing.map((m) => `${m.name}要 ${m.needKg} kg，现在只有 ${m.haveKg} kg`).join('；')}。`);
   }
-  if (state.energyKj < spec.costKj) {
-    throw new Error(`能量不够：蓄电池升到 lv${spec.level} 要 ${spec.costKj} kJ，现在只有 ${Math.floor(state.energyKj)} kJ。`);
+  if (energyAvailable(state, shipPlanetIndex(state)) + 1e-9 < spec.costKj) {
+    throw new Error(`能量不够：蓄电池升到 lv${spec.level} 要 ${spec.costKj} kJ，背包加电网只有 ${Math.floor(energyAvailable(state, shipPlanetIndex(state)))} kJ。`);
   }
   const inventory = { ...state.inventory };
   for (const [id, need] of Object.entries(spec.materials)) {
@@ -4344,7 +4838,7 @@ export function beginBatteryUpgrade(state: GameState, nowMs: number): { state: G
   };
   const realHours = (spec.homeHours * state.msPerPlanetHour) / REAL_MS_PER_HOUR;
   return {
-    state: { ...state, energyKj: state.energyKj - spec.costKj, inventory, builds: [...state.builds, pending] },
+    state: { ...payEnergy(state, shipPlanetIndex(state), spec.costKj, '升级工程'), inventory, builds: [...state.builds, pending] },
     text:
       `开工了：蓄电池 lv${spec.level - 1} → lv${spec.level}。花掉 ${spec.costKj} kJ` +
       `${lines.length > 0 ? ` 和 ${lines.map((m) => `${m.name} ${m.needKg} kg`).join('、')}` : ''}，` +
@@ -4370,7 +4864,8 @@ export function subagentCard(state: GameState, nowMs: number = Date.now()): Suba
   if (next) {
     const queueMsg = buildQueueBlocked(state, nowMs);
     if (queueMsg) blockers.push(queueMsg);
-    if (state.energyKj < next.costKj) blockers.push(`能量不够：要 ${next.costKj} kJ，现在 ${Math.floor(state.energyKj)} kJ。`);
+    const spendable = energyAvailable(state, shipPlanetIndex(state));
+    if (spendable < next.costKj) blockers.push(`能量不够：要 ${next.costKj} kJ，背包加电网只有 ${Math.floor(spendable)} kJ。`);
     for (const m of materials) {
       if (m.haveKg + 1e-9 < m.needKg) blockers.push(`材料不够：${m.name}要 ${m.needKg} kg，现在 ${m.haveKg} kg。`);
     }
@@ -4397,8 +4892,8 @@ export function beginSubagentUpgrade(state: GameState, nowMs: number): { state: 
   if (missing.length > 0) {
     throw new Error(`材料不够：${missing.map((m) => `${m.name}要 ${m.needKg} kg，现在只有 ${m.haveKg} kg`).join('；')}。`);
   }
-  if (state.energyKj < spec.costKj) {
-    throw new Error(`能量不够：子代理升到 lv${spec.level} 要 ${spec.costKj} kJ，现在只有 ${Math.floor(state.energyKj)} kJ。`);
+  if (energyAvailable(state, shipPlanetIndex(state)) + 1e-9 < spec.costKj) {
+    throw new Error(`能量不够：子代理升到 lv${spec.level} 要 ${spec.costKj} kJ，背包加电网只有 ${Math.floor(energyAvailable(state, shipPlanetIndex(state)))} kJ。`);
   }
   const inventory = { ...state.inventory };
   for (const [id, need] of Object.entries(spec.materials)) {
@@ -4415,7 +4910,7 @@ export function beginSubagentUpgrade(state: GameState, nowMs: number): { state: 
   };
   const realHours = (spec.homeHours * state.msPerPlanetHour) / REAL_MS_PER_HOUR;
   return {
-    state: { ...state, energyKj: state.energyKj - spec.costKj, inventory, builds: [...state.builds, pending] },
+    state: { ...payEnergy(state, shipPlanetIndex(state), spec.costKj, '升级工程'), inventory, builds: [...state.builds, pending] },
     text:
       `开工了：子代理 lv${spec.level - 1} → lv${spec.level}。花掉 ${spec.costKj} kJ` +
       `${lines.length > 0 ? ` 和 ${lines.map((m) => `${m.name} ${m.needKg} kg`).join('、')}` : ''}，` +
@@ -4462,10 +4957,10 @@ export function depositTo(
       text: `把 ${kg} kg ${resource} 倒在 ${siteKey} 的堆场上。`,
     };
   }
-  // 着陆舱是容器（只认干粮/水/氧气），把背包里的补给倒进去。
+  // 着陆舱是容器（只认口粮/干粮/水/氧气），把背包里的补给倒进去。
   if (structureId === SHIP_POD_ID) {
     const cap = POD_CAPACITY[resource];
-    if (!cap) throw new Error('着陆舱只装干粮（biomass）、饮用水（water_drink）和氧气（oxygen）。');
+    if (!cap) throw new Error('着陆舱只装口粮（biomass）、干粮（dry_food）、饮用水（water_drink）和氧气（oxygen）。');
     const have = state.inventory[resource] ?? 0;
     if (kg <= 0 || kg > have + 1e-9) throw new Error(`背包里没有那么多${resource}。`);
     const store = { ...(state.stores[SHIP_POD_ID] ?? {}) };
@@ -4488,7 +4983,15 @@ export function depositTo(
     );
   }
   const capacity = storeCapacityKg(structure, resource);
-  if (capacity === 0) throw new Error('这个建筑装不了这种东西。');
+  if (capacity === 0) {
+    if (structure.kind === 'sealer') {
+      throw new Error('封装器只收生物质、氧气、液氨，和它自己产的干粮、氧气瓶、罐装液氨。');
+    }
+    if (structure.kind === 'kiln') {
+      throw new Error('炭化炉只收生物质，和它自己产的活性炭、草木灰。');
+    }
+    throw new Error('这个建筑装不了这种东西。');
+  }
   if (!useRemoteAccess(state, structure)) requireOnSite(state, structure);
   const have = state.inventory[resource] ?? 0;
   if (kg <= 0 || kg > have + 1e-9) throw new Error(`背包里没有那么多${resource}。`);
@@ -4503,7 +5006,7 @@ export function depositTo(
     inventory.cylinder = round3((inventory.cylinder ?? 0) + kg);
     return {
       state: { ...state, inventory, stores: { ...state.stores, [structureId]: { ...store, oxygen } } },
-      text: `把 ${kg} 个氧气瓶推进了居所，拆成 ${round3(kg * O2_PER_BOTTLE)} kg 氧气；钢瓶收回背包。`,
+      text: `把 ${kg} 个氧气瓶推进了居所，拆成 ${oxygenLiters(kg * O2_PER_BOTTLE)} L 氧气；钢瓶收回背包。`,
     };
   }
   return {
@@ -4512,13 +5015,39 @@ export function depositTo(
   };
 }
 
-/** 从仓库/火箭取东西：旁边免费，同行星靠无人机 100 kJ/kg，跨行星不行。 */
+/** 从仓库/火箭取东西：旁边免费，同行星靠无人机 100 kJ/kg，跨行星不行；也认 `site:<key>`（站到站点上取堆场）。 */
 export function withdrawFrom(
   state: GameState,
   structureId: string,
   resource: string,
   kg: number,
 ): { state: GameState; text: string } {
+  if (structureId.startsWith('site:')) {
+    const siteKey = structureId.slice(5);
+    if (!state.sites.some((s) => s.key === siteKey)) throw new Error(`没有这个站点：${siteKey}`);
+    const here = state.location ? siteKeyOf(state.location.planetIndex, state.location.latDeg, state.location.lonDeg) : null;
+    if (here !== siteKey) throw new Error('站点堆场要走到站点上才能取。');
+    const store = state.siteStores[siteKey] ?? {};
+    const have = store[resource] ?? 0;
+    if (kg <= 0 || kg > have + 1e-9) throw new Error(`堆场上没有那么多${resource}。`);
+    const weight = inventoryWeight(state);
+    if (weight + kg > INVENTORY_LIMIT_KG + 1e-9) {
+      throw new Error(`背包快满了：现在 ${round3(weight)} kg，上限 ${INVENTORY_LIMIT_KG} kg。`);
+    }
+    const nextStore = { ...store, [resource]: round3(have - kg) };
+    if (nextStore[resource]! <= 1e-9) delete nextStore[resource];
+    const siteStores = { ...state.siteStores };
+    if (Object.keys(nextStore).length === 0) delete siteStores[siteKey];
+    else siteStores[siteKey] = nextStore;
+    return {
+      state: {
+        ...state,
+        inventory: { ...state.inventory, [resource]: round3((state.inventory[resource] ?? 0) + kg) },
+        siteStores,
+      },
+      text: `从 ${siteKey} 的堆场取了 ${kg} kg ${resource}。`,
+    };
+  }
   if (structureId === SHIP_POD_ID) {
     const store = state.stores[SHIP_POD_ID] ?? {};
     const have = store[resource] ?? 0;
@@ -4617,8 +5146,10 @@ export function setSpeed(state: GameState, speed: number, nowMs: number): GameSt
   }
   const before = state.speed ?? DEFAULT_SPEED;
   if (target === before) return state;
-  const elapsed = Math.max(0, nowMs - state.epochRealMs);
-  return { ...state, speed: target, epochRealMs: nowMs - (elapsed * before) / target };
+  // 暂停中调倍速：锚点仍是暂停那一刻，否则恢复后时钟会跳。
+  const at = state.pausedAtRealMs ?? nowMs;
+  const elapsed = Math.max(0, at - state.epochRealMs);
+  return { ...state, speed: target, epochRealMs: at - (elapsed * before) / target };
 }
 
 /** 买【星际广播】：一局只能买一张，买完另一张永久锁死。 */
@@ -4647,11 +5178,11 @@ export function buyCharter(
         '观光塔台与访客驿站有图纸了；技术星系的广播已经买不到了。知名度从 0 开始——先把地标和停泊位做出来。',
     };
   }
-  if (state.energyKj < CHARTER_TECH_KJ) {
-    throw new Error('能量不够：星际广播 · 技术星系要 ' + CHARTER_TECH_KJ.toLocaleString('en-US') + ' kJ，你现在有 ' + Math.floor(state.energyKj).toLocaleString('en-US') + ' kJ。');
+  if (energyAvailable(state, shipPlanetIndex(state)) < CHARTER_TECH_KJ) {
+    throw new Error('能量不够：星际广播 · 技术星系要 ' + CHARTER_TECH_KJ.toLocaleString('en-US') + ' kJ，背包加电网只有 ' + Math.floor(energyAvailable(state, shipPlanetIndex(state))).toLocaleString('en-US') + ' kJ。');
   }
   return {
-    state: { ...state, charter: 'tech', energyKj: state.energyKj - CHARTER_TECH_KJ, compute: state.compute ?? 0 },
+    state: { ...payEnergy(state, shipPlanetIndex(state), CHARTER_TECH_KJ, '星际广播 · 技术星系'), charter: 'tech', compute: state.compute ?? 0 },
     text:
       '买下了【星际广播 · 技术星系】：星际商会承认你的工业资格证，员工与设备可以进来了。\n' +
       '招募站、员工公寓、晶圆厂有图纸了；旅游星系的广播已经买不到了。计算力从 0 开始——先招人，再开厂。',
@@ -4786,6 +5317,37 @@ export function advanceCharter(system: StarSystem, state: GameState, nowMs: numb
       events.push({ type: 'genesis.fuel', text: '富集塔出了 ' + kg.toFixed(2) + ' kg 氘氚燃料（现在 ' + (next.inventory.deuterium ?? 0).toFixed(2) + ' kg）。' });
     }
   }
+  // 【云超算】：把算力租给星际商人，换信用点。望远镜 lv2 起才有星际信道（lv1 只喊得动商人）。
+  // 顺序有意排在富集塔之后、S2 之前：富集塔是玩家先建的主动产线，S2 是「剩多少烧多少」的兜底；
+  // 若把 S2 排在前面，建了 S2 之后云超算就永远租不出去。
+  const clouds = onPlanet.filter((s) => s.kind === 'cloud_cluster' && powered(s)).length;
+  const rentRate = cloudRentRate(next.upgrades.telescope ?? 0);
+  if (day !== (next.rentDay ?? 0)) {
+    const rentedYesterday = next.rentedCompute ?? 0;
+    const earnedYesterday = next.rentCreditsToday ?? 0;
+    if (rentedYesterday > 0) {
+      events.push({
+        type: 'genesis.rent',
+        text: '星际租约结算：昨天租出去 ' + Math.round(rentedYesterday) + ' 点算力，收了 ' + earnedYesterday + ' 信用点。',
+      });
+    }
+    next = { ...next, rentDay: day, rentedCompute: 0, rentCreditsToday: 0 };
+  }
+  if (clouds > 0 && rentRate > 0 && staff >= CLOUD_STAFF_NEEDED) {
+    const wantRent = clouds * CLOUD_COMPUTE_PER_HOUR * delta;
+    const usedRent = Math.min(next.compute ?? 0, wantRent);
+    if (usedRent > 0) {
+      const credits = Math.round(usedRent * rentRate);
+      next = {
+        ...next,
+        compute: Math.max(0, (next.compute ?? 0) - usedRent),
+        credits: next.credits + credits,
+        rentedCompute: (next.rentedCompute ?? 0) + usedRent,
+        rentCreditsToday: (next.rentCreditsToday ?? 0) + credits,
+        rentCreditsTotal: (next.rentCreditsTotal ?? 0) + credits,
+      };
+    }
+  }
   // 【拟造S2机关】：富集塔优先吃算力，剩下的按 2 算力/时 → 40,000 kJ/时 换成电。
   const s2 = (next.wonders ?? []).filter((w) => w === 's2_engine').length;
   if (s2 > 0) {
@@ -4908,6 +5470,14 @@ export const BUILD_SPECS: Record<
     buildHours: HEAVY_WATER_HOME_HOURS,
     upkeepKjPerHour: HEAVY_WATER_KJ_PER_HOUR,
     tungsten: HEAVY_WATER_TUNGSTEN,
+    charter: 'tech',
+  },
+  cloud_cluster: {
+    label: '云超算',
+    costKj: CLOUD_COST_KJ,
+    buildHours: CLOUD_HOME_HOURS,
+    upkeepKjPerHour: CLOUD_KJ_PER_HOUR,
+    tungsten: CLOUD_TUNGSTEN,
     charter: 'tech',
   },
   fence: { label: '围栏', costKj: 20_000, buildHours: 0.2, upkeepKjPerHour: 20, tungsten: 1 },
@@ -5521,95 +6091,253 @@ export function advanceLife(system: StarSystem, state: GameState, nowMs: number)
     }
   };
 
-  // 水泵：抽淡水（靠海抽上来的要脱盐，产量打对折）。
-  runChain('pump', (siteKey, hours, store) => {
-    const site = state.sites.find((x) => x.key === siteKey);
-    const planet = site ? system.planets[site.planetIndex - 1] : undefined;
-    let factor = 1;
-    if (site && planet && planet.surface.kind === 'terrestrial') {
-      const surface = planet.surface as TerrestrialSurface;
-      const coast = coastDistanceFor(surface, site.latDeg, site.lonDeg);
-      if (coast > 0 && coast <= SEA_WATER_COAST_KM) factor = SEA_WATER_FACTOR;
+  // 管路相关的内仓（净化器缓冲、居所/仓库/着陆舱里的存货）都走 state.stores。
+  let storesChanged = false;
+  let warehouseStores = { ...(state.stores ?? {}) };
+
+  // 水泵：抽淡水，只能打进净化器（靠海抽上来的要脱盐，产量打对折）。
+  // 没接净化器就不出水——管子是水泵的出口，不是装饰。
+  if (powered) {
+    for (const pump of state.structures) {
+      if (pump.kind !== 'pump') continue;
+      const target = pump.pipesOut ? state.structures.find((s) => s.id === pump.pipesOut) : undefined;
+      if (!target || target.kind !== 'purifier') continue;
+      const site = state.sites.find((x) => x.key === pump.siteKey);
+      const planet = site ? system.planets[site.planetIndex - 1] : undefined;
+      let factor = 1;
+      if (site && planet && planet.surface.kind === 'terrestrial') {
+        const surface = planet.surface as TerrestrialSurface;
+        const coast = coastDistanceFor(surface, site.latDeg, site.lonDeg);
+        if (coast > 0 && coast <= SEA_WATER_COAST_KM) factor = SEA_WATER_FACTOR;
+      }
+      const box = { ...(warehouseStores[target.id] ?? {}) };
+      const room = Math.max(0, storeCapacityKg(target, 'water') - (box.water ?? 0));
+      const add = Math.min(PUMP_WATER_PER_HOUR * delta * factor, room);
+      if (!(add > 1e-9)) continue;
+      box.water = round3((box.water ?? 0) + add);
+      warehouseStores = { ...warehouseStores, [target.id]: box };
+      storesChanged = true;
     }
-    const kg = PUMP_WATER_PER_HOUR * hours * factor;
-    const next = addToSiteStore({ [siteKey]: store }, siteKey, 'water', kg)[siteKey] ?? store;
-    return { store: next };
-  });
+  }
 
-  // 炭化炉：生物质 → 活性炭 + 灰。
-  runChain('kiln', (_siteKey, hours, store) => {
-    const usable = Math.min(KILN_BIOMASS_PER_HOUR * hours, store.biomass ?? 0);
-    if (usable <= 0) return { store };
-    const next = { ...store };
-    next.biomass = round3((next.biomass ?? 0) - usable);
-    if (next.biomass <= 0) delete next.biomass;
-    next.charcoal = round3((next.charcoal ?? 0) + usable * KILN_CHARCOAL_PER_BIOMASS);
-    next.ash = round3((next.ash ?? 0) + usable * KILN_ASH_PER_BIOMASS);
-    return { store: next };
-  });
+  // 炭化炉：生物质 → 活性炭 + 灰。它自己也是个容器：料从自己的仓里拿（不够再拿同站堆场/母舰货舱），
+  // 活性炭与灰留在自己的仓里——所以建好之后要先把生物质倒进去，它才有得烧。
+  if (powered) {
+    for (const kiln of state.structures) {
+      if (kiln.kind !== 'kiln') continue;
+      const own = { ...(warehouseStores[kiln.id] ?? {}) };
+      const onCarrier = kiln.siteKey.startsWith(CARRIER_KEY_PREFIX);
+      const yardKey = onCarrier ? kiln.siteKey.slice(CARRIER_KEY_PREFIX.length) : kiln.siteKey;
+      const yard = { ...((onCarrier ? warehouseStores[yardKey] : siteStores[yardKey]) ?? {}) };
+      const have = (store: Record<string, number>, id: string): number => store[id] ?? 0;
+      const charRoom = Math.max(0, storeCapacityKg(kiln, 'charcoal') - have(own, 'charcoal'));
+      const ashRoom = Math.max(0, storeCapacityKg(kiln, 'ash') - have(own, 'ash'));
+      const feed = Math.min(
+        KILN_BIOMASS_PER_HOUR * delta,
+        have(own, 'biomass') + have(yard, 'biomass'),
+        charRoom / KILN_CHARCOAL_PER_BIOMASS,
+        ashRoom / KILN_ASH_PER_BIOMASS,
+      );
+      if (!(feed > 1e-9)) continue;
+      // 先吃自己的仓，不够再吃堆场（旧档的料都在堆场上）。
+      const fromOwn = Math.min(feed, have(own, 'biomass'));
+      if (fromOwn > 0) {
+        own.biomass = round3(have(own, 'biomass') - fromOwn);
+        if (own.biomass! <= 1e-9) delete own.biomass;
+      }
+      const fromYard = feed - fromOwn;
+      if (fromYard > 1e-9) {
+        yard.biomass = round3(Math.max(0, have(yard, 'biomass') - fromYard));
+        if (yard.biomass <= 1e-9) delete yard.biomass;
+      }
+      own.charcoal = round3(have(own, 'charcoal') + feed * KILN_CHARCOAL_PER_BIOMASS);
+      own.ash = round3(have(own, 'ash') + feed * KILN_ASH_PER_BIOMASS);
+      warehouseStores = { ...warehouseStores, [kiln.id]: own };
+      if (onCarrier) {
+        warehouseStores = { ...warehouseStores, [yardKey]: yard };
+      } else {
+        siteStores = { ...siteStores, [yardKey]: yard };
+      }
+      storesChanged = true;
+    }
+  }
 
-  // 净化器：原水 + 活性炭 → 饮用水。
-  runChain('purifier', (_siteKey, hours, store) => {
-    const batches = Math.min(
-      (PURIFIER_RAW_WATER_PER_HOUR * hours) / PURIFIER_RAW_WATER_PER_HOUR,
-      (store.water ?? 0) / PURIFIER_RAW_WATER_PER_HOUR,
-      (store.charcoal ?? 0) / PURIFIER_CHARCOAL_PER_HOUR,
-    );
-    if (batches <= 0) return { store };
-    const next = { ...store };
-    next.water = round3((next.water ?? 0) - batches * PURIFIER_RAW_WATER_PER_HOUR);
-    next.charcoal = round3((next.charcoal ?? 0) - batches * PURIFIER_CHARCOAL_PER_HOUR);
-    next.water_drink = round3((next.water_drink ?? 0) + batches * PURIFIER_DRINK_PER_HOUR);
-    if (next.water <= 0) delete next.water;
-    if (next.charcoal <= 0) delete next.charcoal;
-    return { store: next };
-  });
+  // 净化器：原水（自己的缓冲，旧档在堆场）+ 活性炭 → 饮用水，打进接好的出口（仓库/居所/着陆舱）。
+  if (powered) {
+    for (const pur of state.structures) {
+      if (pur.kind !== 'purifier') continue;
+      const targetId = pur.pipesOut;
+      if (!targetId) continue;
+      const target = targetId === PIPE_POD_TARGET ? undefined : state.structures.find((s) => s.id === targetId);
+      const cap = targetId === PIPE_POD_TARGET
+        ? (POD_CAPACITY.water_drink ?? 0)
+        : target ? storeCapacityKg(target, 'water_drink') : 0;
+      if (!(cap > 0)) continue;
+      const tgt = { ...(warehouseStores[targetId] ?? {}) };
+      const room = Math.max(0, cap - (tgt.water_drink ?? 0));
+      if (!(room > 1e-9)) continue;
+      const own = { ...(warehouseStores[pur.id] ?? {}) };
+      const yard = { ...(siteStores[pur.siteKey] ?? {}) };
+      const rawHave = (own.water ?? 0) + (yard.water ?? 0);
+      // 活性炭可能在堆场、净化器自己的仓，或同站点炭化炉的料仓里（炭化炉也是容器，成品放它自己仓里）。
+      const kilnsHere = state.structures.filter((s) => s.kind === 'kiln' && s.siteKey === pur.siteKey);
+      const charHave = (own.charcoal ?? 0) + (yard.charcoal ?? 0)
+        + kilnsHere.reduce((sum, s) => sum + (warehouseStores[s.id]?.charcoal ?? 0), 0);
+      const batches = Math.min(
+        delta,
+        rawHave / PURIFIER_RAW_WATER_PER_HOUR,
+        charHave / PURIFIER_CHARCOAL_PER_HOUR,
+        room / PURIFIER_DRINK_PER_HOUR,
+      );
+      if (!(batches > 1e-9)) continue;
+      // 先从自己的缓冲取原水，不够再取同站堆场（迁移前的旧档水都在堆场）。
+      let raw = batches * PURIFIER_RAW_WATER_PER_HOUR;
+      const fromOwn = Math.min(raw, own.water ?? 0);
+      own.water = round3((own.water ?? 0) - fromOwn);
+      if (own.water <= 0) delete own.water;
+      raw -= fromOwn;
+      if (raw > 1e-9) {
+        yard.water = round3((yard.water ?? 0) - raw);
+        if (yard.water <= 0) delete yard.water;
+      }
+      // 活性炭同样先堆场、后自己的仓、最后同站点的炭化炉。
+      let char = batches * PURIFIER_CHARCOAL_PER_HOUR;
+      const fromYard = Math.min(char, yard.charcoal ?? 0);
+      yard.charcoal = round3((yard.charcoal ?? 0) - fromYard);
+      if (yard.charcoal <= 0) delete yard.charcoal;
+      char -= fromYard;
+      if (char > 1e-9) {
+        const fromOwnChar = Math.min(char, own.charcoal ?? 0);
+        own.charcoal = round3((own.charcoal ?? 0) - fromOwnChar);
+        if (own.charcoal <= 0) delete own.charcoal;
+        char -= fromOwnChar;
+      }
+      for (const kiln of kilnsHere) {
+        if (char <= 1e-9) break;
+        const box = { ...(warehouseStores[kiln.id] ?? {}) };
+        const got = Math.min(char, box.charcoal ?? 0);
+        if (!(got > 1e-9)) continue;
+        box.charcoal = round3((box.charcoal ?? 0) - got);
+        if (box.charcoal <= 0) delete box.charcoal;
+        warehouseStores = { ...warehouseStores, [kiln.id]: box };
+        char -= got;
+      }
+      tgt.water_drink = round3((tgt.water_drink ?? 0) + batches * PURIFIER_DRINK_PER_HOUR);
+      warehouseStores = { ...warehouseStores, [pur.id]: own, [targetId]: tgt };
+      siteStores = { ...siteStores, [pur.siteKey]: yard };
+      storesChanged = true;
+    }
+  }
 
-  // 封装器：氧气 + 钢瓶 → 氧气瓶；液氨 + 钢瓶 → 罐装液氨（钢瓶从背包出）。
+  // 封装器：一座容器，也是一台加工机。料从它自己的仓里拿（不够再拿同站堆场/母舰货舱），
+  // 成品（干粮、氧气瓶、罐装液氨）留在自己的仓里；钢瓶是可反复用的工具，从背包出。
   let cylinders = state.inventory.cylinder ?? 0;
   let bottlesMade = 0;
   let cansMade = 0;
-  runChain('sealer', (_siteKey, hours, store) => {
-    const next = { ...store };
-    const oxygen = next.oxygen ?? 0;
-    const byO2 = Math.floor(oxygen / O2_PER_BOTTLE);
-    const byCyl = Math.floor(cylinders);
-    const byTime = Math.floor((SEALER_OXYGEN_PER_HOUR * hours) / O2_PER_BOTTLE);
-    const make = Math.max(0, Math.min(byO2, byCyl, byTime));
-    if (make > 0) {
-      next.oxygen = round3(oxygen - make * O2_PER_BOTTLE);
-      if (next.oxygen <= 0) delete next.oxygen;
-      next.o2_bottle = Math.round((next.o2_bottle ?? 0) + make);
-      cylinders -= make;
-      bottlesMade += make;
+  let sealerEnergy = state.energyKj;
+  if (powered) {
+    for (const s of state.structures) {
+      if (s.kind !== 'sealer') continue;
+      const own = { ...(warehouseStores[s.id] ?? {}) };
+      const onCarrier = s.siteKey.startsWith(CARRIER_KEY_PREFIX);
+      const yardKey = onCarrier ? s.siteKey.slice(CARRIER_KEY_PREFIX.length) : s.siteKey;
+      const yard = { ...((onCarrier ? warehouseStores[yardKey] : siteStores[yardKey]) ?? {}) };
+      const have = (store: Record<string, number>, id: string): number => store[id] ?? 0;
+      /** 先从封装器自己的仓里拿，不够再拿同站堆场（旧档的料都倒在堆场上）。 */
+      const take = (id: string, want: number): number => {
+        if (!(want > 1e-9)) return 0;
+        let got = Math.min(want, have(own, id));
+        if (got > 0) {
+          own[id] = round3(have(own, id) - got);
+          if (own[id]! <= 1e-9) delete own[id];
+        }
+        const rest = want - got;
+        if (rest > 1e-9) {
+          const fromYard = Math.min(rest, have(yard, id));
+          if (fromYard > 0) {
+            yard[id] = round3(have(yard, id) - fromYard);
+            if (yard[id]! <= 1e-9) delete yard[id];
+            got += fromYard;
+          }
+        }
+        return got;
+      };
+      let produced = false;
+      // 1) 氧气 + 钢瓶 → 氧气瓶：一个瓶装 5 kg 氧，每母星时至多装一瓶。
+      // 这里不能按「0.5 kg/h」算整瓶——tick 是每小时一步，小数永远攒不满一瓶（老代码的真 bug）。
+      const o2 = have(own, 'oxygen') + have(yard, 'oxygen');
+      const bottlesPerHour = Math.max(SEALER_BOTTLES_PER_HOUR, Math.floor(delta) * SEALER_BOTTLES_PER_HOUR);
+      const bottles = Math.max(
+        0,
+        Math.min(Math.floor(o2 / O2_PER_BOTTLE), Math.floor(cylinders), bottlesPerHour),
+      );
+      if (bottles > 0) {
+        take('oxygen', bottles * O2_PER_BOTTLE);
+        own.o2_bottle = Math.round(have(own, 'o2_bottle') + bottles);
+        cylinders -= bottles;
+        bottlesMade += bottles;
+        produced = true;
+      }
+      // 2) 液氨 + 钢瓶 → 罐装液氨：一个钢瓶一罐，每小时最多 2 罐。
+      const liquid = have(own, 'ammonia_liquid') + have(yard, 'ammonia_liquid');
+      const cans = Math.max(0, Math.min(Math.floor(liquid), Math.floor(cylinders), Math.floor(SEALER_CANS_PER_HOUR * delta)));
+      if (cans > 0) {
+        take('ammonia_liquid', cans);
+        own.canned_ammonia = Math.round(have(own, 'canned_ammonia') + cans);
+        cylinders -= cans;
+        cansMade += cans;
+        produced = true;
+      }
+      // 3) 生物质 → 干粮：1 kg → 0.6 kg，每 kg 要 500 kJ，每小时最多 20 kg。
+      const fresh = have(own, 'biomass') + have(yard, 'biomass');
+      const byPower = Math.floor(sealerEnergy / DRY_KJ_PER_KG);
+      const dryKg = round3(Math.max(0, Math.min(SEALER_DRY_KG_PER_HOUR * delta, fresh, byPower)));
+      if (dryKg > 0) {
+        take('biomass', dryKg);
+        own.dry_food = round3(have(own, 'dry_food') + dryKg * DRIED_FOOD_RATIO);
+        sealerEnergy -= dryKg * DRY_KJ_PER_KG;
+        produced = true;
+      }
+      if (produced) {
+        storesChanged = true;
+        warehouseStores = { ...warehouseStores, [s.id]: own };
+        if (onCarrier) warehouseStores = { ...warehouseStores, [yardKey]: yard };
+        else siteStores = { ...siteStores, [yardKey]: yard };
+      }
     }
-    // 液氨也在这里封装：一个钢瓶一罐。
-    const liquid = next.ammonia_liquid ?? 0;
-    const cans = Math.max(0, Math.min(Math.floor(liquid), Math.floor(cylinders), Math.floor(2 * hours)));
-    if (cans > 0) {
-      next.ammonia_liquid = round3(liquid - cans);
-      if (next.ammonia_liquid <= 0) delete next.ammonia_liquid;
-      next.canned_ammonia = Math.round((next.canned_ammonia ?? 0) + cans);
-      cylinders -= cans;
-      cansMade += cans;
+  }
+  // 大气提取器：抽氧，只能打进接好的居所或着陆舱；没接管就不出氧。
+  if (powered) {
+    for (const ex of state.structures) {
+      if (ex.kind !== 'atmo_extractor') continue;
+      if ((ex.extractGas ?? 'oxygen') !== 'oxygen') continue;
+      const targetId = ex.pipesOut;
+      if (!targetId) continue;
+      const target = targetId === PIPE_POD_TARGET ? undefined : state.structures.find((s) => s.id === targetId);
+      if (targetId !== PIPE_POD_TARGET && (!target || target.kind !== 'habitat')) continue;
+      const site = state.sites.find((x) => x.key === ex.siteKey);
+      if (!site) continue;
+      const reading = atmosphereReadingOf(system, site.planetIndex);
+      if (reading.oxygenFraction < EXTRACTOR_MIN_O2_FRACTION) continue;
+      const cap = targetId === PIPE_POD_TARGET ? (POD_CAPACITY.oxygen ?? 0) : HABITAT_CAP.oxygen;
+      const box = { ...(warehouseStores[targetId] ?? {}) };
+      const room = Math.max(0, cap - (box.oxygen ?? 0));
+      const add = Math.min(EXTRACTOR_OXYGEN_PER_HOUR * delta, room);
+      if (!(add > 1e-9)) continue;
+      box.oxygen = round3((box.oxygen ?? 0) + add);
+      warehouseStores = { ...warehouseStores, [targetId]: box };
+      storesChanged = true;
     }
-    return make > 0 || cans > 0 ? { store: next } : { store };
-  });
-  let carried = state;
-  if (bottlesMade > 0) {
-    const nextInv: Record<string, number> = { ...state.inventory, cylinder: round3(cylinders) };
-    if (nextInv.cylinder! <= 0) delete nextInv.cylinder;
-    carried = { ...state, inventory: nextInv };
   }
 
-  // 大气提取器：直接分氧。
-  runChain('atmo_extractor', (siteKey, hours, store) => {
-    const site = state.sites.find((x) => x.key === siteKey);
-    if (!site) return { store };
-    const reading = atmosphereReadingOf(system, site.planetIndex);
-    if (reading.oxygenFraction < EXTRACTOR_MIN_O2_FRACTION) return { store };
-    return { store: addToSiteStore({ [siteKey]: store }, siteKey, 'oxygen', EXTRACTOR_OXYGEN_PER_HOUR * hours)[siteKey] ?? store };
-  });
+  let carried: GameState = state;
+  if (sealerEnergy !== state.energyKj) carried = { ...carried, energyKj: round3(Math.max(0, sealerEnergy)) };
+  if (storesChanged) carried = { ...carried, stores: warehouseStores };
+  if (bottlesMade + cansMade > 0) {
+    const nextInv: Record<string, number> = { ...carried.inventory, cylinder: round3(cylinders) };
+    if (nextInv.cylinder! <= 0) delete nextInv.cylinder;
+    carried = { ...carried, inventory: nextInv };
+  }
 
   return finishLife(carried, siteStores, events, nowHours, system);
 }
@@ -5739,24 +6467,44 @@ function spoilFoods(
   return { stores, warehouses };
 }
 
-/** 把新鲜食物烘干：1 kg → 0.6 kg 干粮，每 kg 要 500 kJ。干粮几乎不坏，但也没那么顶饱。 */
-export function dryFood(state: GameState, siteKey: string, kg: number): { state: GameState; text: string } {
+/** 这座站点上的封装器（干粮只能在它里面压）。 */
+export function sealerAt(state: GameState, siteKey: string): StructureRecord | undefined {
+  return state.structures.find((s) => s.kind === 'sealer' && s.siteKey === siteKey);
+}
+
+/**
+ * 在封装器里压干粮：1 kg → 0.6 kg，每 kg 要 500 kJ。干粮几乎不坏，但也没那么顶饱。
+ * 料先看封装器自己的仓，不够再从同站堆场（母舰上是货舱）拿；成品进封装器的仓。
+ */
+export function dryFood(state: GameState, sealerId: string, kg: number): { state: GameState; text: string } {
   if (state.transit) throw new Error('移动途中不能干活。');
-  const kiln = state.structures.find((s) => s.kind === 'kiln' && s.siteKey === siteKey);
-  if (!kiln) throw new Error('这个站点没有【炭化炉】——烘干要用它的余热。');
-  const store = state.siteStores[siteKey] ?? {};
-  const have = store.biomass ?? 0;
-  const use = Math.min(kg, have);
-  if (use <= 0) throw new Error('堆场里没有新鲜食物可烘。');
+  const sealer = state.structures.find((s) => s.id === sealerId && s.kind === 'sealer');
+  if (!sealer) throw new Error('没有这台【封装器】——干粮要在封装器里压。');
+  const onCarrier = sealer.siteKey.startsWith(CARRIER_KEY_PREFIX);
+  const yardKey = onCarrier ? sealer.siteKey.slice(CARRIER_KEY_PREFIX.length) : sealer.siteKey;
+  const own = { ...(state.stores[sealerId] ?? {}) };
+  const yard = { ...((onCarrier ? state.stores[yardKey] : state.siteStores[yardKey]) ?? {}) };
+  const have = (own.biomass ?? 0) + (yard.biomass ?? 0);
+  const use = round3(Math.min(kg, have));
+  if (!(use > 0)) throw new Error('封装器里（和脚边堆场上）没有新鲜食物可压。');
   const cost = use * DRY_KJ_PER_KG;
-  const spent = spendEnergy(state, cost, '烘干');
-  const nextStore = { ...store };
-  nextStore.biomass = round3(have - use);
-  if (nextStore.biomass <= 0) delete nextStore.biomass;
-  nextStore.dry_food = round3((nextStore.dry_food ?? 0) + use * DRIED_FOOD_RATIO);
+  const spent = spendEnergy(state, cost, '压干粮');
+  const fromOwn = Math.min(use, own.biomass ?? 0);
+  own.biomass = round3((own.biomass ?? 0) - fromOwn);
+  if (own.biomass <= 0) delete own.biomass;
+  const fromYard = round3(use - fromOwn);
+  if (fromYard > 0) {
+    yard.biomass = round3((yard.biomass ?? 0) - fromYard);
+    if (yard.biomass <= 0) delete yard.biomass;
+  }
+  own.dry_food = round3((own.dry_food ?? 0) + use * DRIED_FOOD_RATIO);
+  const stores = onCarrier
+    ? { ...spent.stores, [sealerId]: own, [yardKey]: yard }
+    : { ...spent.stores, [sealerId]: own };
+  const siteStores = onCarrier ? spent.siteStores : { ...spent.siteStores, [yardKey]: yard };
   return {
-    state: { ...spent, siteStores: { ...spent.siteStores, [siteKey]: nextStore } },
-    text: `烘好了：${use.toFixed(1)} kg 新鲜食物 → ${(use * DRIED_FOOD_RATIO).toFixed(1)} kg 干粮，花了 ${cost.toLocaleString('en-US')} kJ。`,
+    state: { ...spent, stores, siteStores },
+    text: `压好了：${use.toFixed(1)} kg 新鲜食物 → ${(use * DRIED_FOOD_RATIO).toFixed(1)} kg 干粮（装进封装器），花了 ${cost.toLocaleString('en-US')} kJ。`,
   };
 }
 
@@ -5791,38 +6539,52 @@ function finishLife(
   if (sleepersNow > 0 && dormantHours > 0) {
     const demand = lifeDemand(0, sleepersNow, dormantHours);
     const pod = { ...(next.stores[SHIP_POD_ID] ?? {}) };
-    const before = podTightestFraction(pod);
+    const beforeHours = podHoursLeft(pod, sleepersNow);
     const eat = (key: string, want: number): number => {
       const got = Math.min(want, pod[key] ?? 0);
       pod[key] = round3((pod[key] ?? 0) - got);
       if ((pod[key] ?? 0) <= 0) delete pod[key];
       return got;
     };
-    const gotFood = eat('biomass', demand.food);
+    const gotFood = eatFood(eat, demand.food);
     const gotWater = eat('water_drink', demand.water);
     const gotO2 = eat('oxygen', demand.oxygen);
-    const after = podTightestFraction(pod);
+    const afterHours = podHoursLeft(pod, sleepersNow);
     next = { ...next, stores: { ...next.stores, [SHIP_POD_ID]: pod } };
     const short =
       gotFood + 1e-6 < demand.food || gotWater + 1e-6 < demand.water || gotO2 + 1e-6 < demand.oxygen;
+    // 断供要留下账：攒够宽限期后，每 24 小时一层「休眠损耗」，叫醒时按层补料。
+    // 只在真的给不齐时累加；补给充足时不回血，欠下的照旧（这是损伤，不是计时）。
     if (short) {
+      next = { ...next, cryoShortHours: round3((next.cryoShortHours ?? 0) + dormantHours) };
+    }
+    const lastLowstock = next.lastLowstockHomeHours;
+    const lowstockDue = lastLowstock === undefined || nowHours - lastLowstock >= 6 - 1e-9;
+    if (short && lowstockDue) {
+      next = { ...next, lastLowstockHomeHours: nowHours };
+      const layers = cryoDebtLayers(next);
+      const debt = layers > 0 ? `，已经攒下 ${layers} 层休眠损耗（叫醒时每人要补 ${CRYO_REVIVE_PER_LAYER.food} kg 粮、${CRYO_REVIVE_PER_LAYER.water} L 水、${oxygenLiters(CRYO_REVIVE_PER_LAYER.oxygen)} L 氧）` : '';
       events.push({
         type: 'genesis.lowstock',
         text: `${formatTime(next.calendar, nowHours)} 着陆舱断供了：睡着的人每小时要口粮 ${round3(
           lifeDemand(0, sleepersNow, 1).food,
-        )} kg、水 ${round3(lifeDemand(0, sleepersNow, 1).water)} L、氧气 ${round3(
+        )} kg、水 ${round3(lifeDemand(0, sleepersNow, 1).water)} L、氧气 ${oxygenLiters(
           lifeDemand(0, sleepersNow, 1).oxygen,
-        )} kg，舱里已经给不齐。他们不会死，但一醒来就会饿回去——去种、去抽水、去产氧。`,
+        )} L，舱里已经给不齐${debt}。他们不会死，但这样睡着会攒下亏空——去种、去抽水、去产氧。`,
       });
-    } else if (before >= POD_ALERT_FRACTION && after < POD_ALERT_FRACTION) {
+    } else if (
+      beforeHours !== null &&
+      afterHours !== null &&
+      beforeHours > POD_WARN_HOME_HOURS &&
+      afterHours <= POD_WARN_HOME_HOURS
+    ) {
+      next = { ...next, lastLowstockHomeHours: nowHours };
       events.push({
         type: 'genesis.lowstock',
-        text: `${formatTime(next.calendar, nowHours)} 着陆舱的补给只剩三成了：粮 ${round3(
-          pod.biomass ?? 0,
-        )} kg、水 ${round3(pod.water_drink ?? 0)} L、氧 ${round3(pod.oxygen ?? 0)} kg，${sleepersNow} 个人睡着大约还能撑 ${Math.max(
+        text: `${formatTime(next.calendar, nowHours)} 着陆舱的补给还能撑 ${Math.max(
           0,
-          Math.floor(shipSupplyStatus(next).hoursLeft ?? 0),
-        )} 母星时。`,
+          afterHours,
+        )} 母星时（${POD_LIMIT_LABELS[podSupplyLeft(pod, sleepersNow)!.limiting]}先用完）——警戒线是 ${POD_WARN_HOME_HOURS} 母星时：粮 ${round3(pod.biomass ?? 0)} kg${(pod.dry_food ?? 0) > 0 ? ` + 干粮 ${round3(pod.dry_food ?? 0)} kg` : ''}、水 ${round3(pod.water_drink ?? 0)} L、氧 ${oxygenLiters(pod.oxygen ?? 0)} L，${sleepersNow} 个人睡着。去种、去抽水、去产氧。`,
       });
     }
   }
@@ -5856,7 +6618,7 @@ function finishLife(
       }
       return got;
     };
-    const gotFood = pull('biomass', demand.food);
+    const gotFood = eatFood(pull, demand.food);
     const gotWater = pull('water_drink', demand.water);
     const gotO2 = pull('oxygen', demand.oxygen);
     const enough = gotFood >= demand.food - 1e-6 && gotWater >= demand.water - 1e-6 && gotO2 >= demand.oxygen - 1e-6;
@@ -6017,18 +6779,22 @@ export function advanceLabor(system: StarSystem, state: GameState, nowMs: number
       for (const entry of ready) {
         if (budget <= 0) break;
         const result = harvestPlant(entry.plant, climate.fertility, nutrientFactor(entry.plant, climate));
-        const kg = round3(result.resourceKg * bonus);
-        if (kg <= 0) continue;
-        if (free < kg) break; // 仓库满了：东西放不下，今天剩下的先不收。
+        // 主产物与干生物质都要进仓库；resource 本身就是生物质时只算一份。
+        const main = round3(result.resourceKg * bonus);
+        const dry = result.resource === 'biomass' ? 0 : round3(result.biomassKg * bonus);
+        const total = round3(main + dry);
+        if (total <= 0) continue;
+        if (free < total) break; // 仓库满了：东西放不下，今天剩下的先不收。
         const stock = { ...(stores[store.id] ?? {}) };
-        stock[result.resource] = round3((stock[result.resource] ?? 0) + kg);
+        if (main > 0) stock[result.resource] = round3((stock[result.resource] ?? 0) + main);
+        if (dry > 0) stock.biomass = round3((stock.biomass ?? 0) + dry);
         stores[store.id] = stock;
-        free -= kg;
+        free -= total;
         const idx = kept.findIndex((p) => p.id === entry.plant.id);
         if (idx >= 0) kept.splice(idx, 1);
         if (result.plant) kept.push(result.plant);
         harvested += 1;
-        bonusKg += kg - result.resourceKg;
+        bonusKg += total - round3(result.resourceKg + (result.resource === 'biomass' ? 0 : result.biomassKg));
         budget -= 1;
       }
       plants[siteKey] = kept;
@@ -6178,18 +6944,57 @@ export function wakeHumans(
     throw new Error('休眠舱里已经没人了——这一船的人全醒了，之后只能靠他们自己生养。');
   }
   const taking = Math.min(carrier ? CARRIER_CREW_CAP : PEOPLE_PER_HABITAT, sleepers);
+  // 叫醒是要付账的：B 的兜底——舱里得先留出 24 小时的休眠补给；
+  // A 的惩罚——宽限期过后每 24 小时攒一层休眠损耗，每人每层补 0.4 kg 粮、0.5 L 水、0.1 kg 氧。
+  const demand = reviveDemand(state, taking);
+  const pod = { ...(state.stores[SHIP_POD_ID] ?? {}) };
+  const lack = (key: string, want: number): number => Math.max(0, want - (pod[key] ?? 0));
+  // 口粮可以是新鲜生物质，也可以是干粮（1 kg 干粮 ≈ 1.67 kg 新鲜）。
+  const podFoodEq = (pod.biomass ?? 0) + (pod.dry_food ?? 0) * DRY_FOOD_EQUIV_KG;
+  const shortFood = Math.max(0, demand.food - podFoodEq);
+  const shortWater = lack('water_drink', demand.water);
+  const shortO2 = lack('oxygen', demand.oxygen);
+  if (shortFood > 1e-6 || shortWater > 1e-6 || shortO2 > 1e-6) {
+    const parts: string[] = [];
+    if (shortFood > 1e-6) parts.push(`${round3(shortFood)} kg 口粮`);
+    if (shortWater > 1e-6) parts.push(`${round3(shortWater)} L 水`);
+    if (shortO2 > 1e-6) parts.push(`${oxygenLiters(shortO2)} L 氧气`);
+    const debt =
+      demand.layers > 0 ? `休眠舱断供已经攒下 ${demand.layers} 层休眠损耗（每人每层要补 ${CRYO_REVIVE_PER_LAYER.food} kg 粮、${CRYO_REVIVE_PER_LAYER.water} L 水、${oxygenLiters(CRYO_REVIVE_PER_LAYER.oxygen)} L 氧），` : '';
+    throw new Error(
+      `着陆舱里的补给不够叫醒这 ${taking} 个人：${debt}还差 ${parts.join('、')}。先补舱（genesis_store { action: "deposit", building: "pod" }），或者再等等。`,
+    );
+  }
+  const freshUsed = Math.min(demand.food, pod.biomass ?? 0);
+  pod.biomass = round3((pod.biomass ?? 0) - freshUsed);
+  const dryUsed = round3(Math.max(0, demand.food - freshUsed) * DRIED_FOOD_RATIO);
+  if (dryUsed > 0) pod.dry_food = round3((pod.dry_food ?? 0) - dryUsed);
+  pod.water_drink = round3((pod.water_drink ?? 0) - demand.water);
+  pod.oxygen = round3((pod.oxygen ?? 0) - demand.oxygen);
+  for (const key of ['biomass', 'dry_food', 'water_drink', 'oxygen']) {
+    if ((pod[key] ?? 0) <= 0) delete pod[key];
+  }
+  const reviveNote = `叫醒前先垫了一顿：用掉 ${demand.food} kg 口粮、${demand.water} L 水、${oxygenLiters(demand.oxygen)} L 氧气${demand.layers > 0 ? `（含 ${demand.layers} 层休眠损耗）` : ''}。`;
   const structures = state.structures.map((s) => {
     if (carrier && s.id === carrier.id) return { ...s, crew: taking };
     if (habitat && s.id === habitat.id) return { ...s, awake: taking };
     return s;
   });
   return {
-    state: { ...state, structures, awakened: true, sleepers: sleepers - taking, birthHours: state.birthHours ?? 0 },
-    text: carrier
-      ? `${taking} 个人爬进了空天母舰的乘员舱。他们隔着舷窗往下看：云层像海，风在船身外面刮得整艘船轻轻发抖。` +
-        (sleepers - taking > 0 ? `休眠舱里还剩 ${sleepers - taking} 个人。` : '这一船的人，现在全醒了。')
-      : `${taking} 个人从休眠舱里坐了起来。他们先是很久没说话，然后问你：这是哪。` +
-        (sleepers - taking > 0 ? `休眠舱里还剩 ${sleepers - taking} 个人。` : '这一船的人，现在全醒了。'),
+    state: {
+      ...state,
+      structures,
+      stores: { ...state.stores, [SHIP_POD_ID]: pod },
+      awakened: true,
+      sleepers: sleepers - taking,
+      birthHours: state.birthHours ?? 0,
+    },
+    text:
+      (carrier
+        ? `${taking} 个人爬进了空天母舰的乘员舱。他们隔着舷窗往下看：云层像海，风在船身外面刮得整艘船轻轻发抖。`
+        : `${taking} 个人从休眠舱里坐了起来。他们先是很久没说话，然后问你：这是哪。`) +
+      (sleepers - taking > 0 ? `休眠舱里还剩 ${sleepers - taking} 个人。` : '这一船的人，现在全醒了。') +
+      reviveNote,
     awakened: true,
   };
 }
@@ -6285,6 +7090,10 @@ export function repairGameRaw(raw: unknown): unknown {
     ['speed', 1],
     ['reputation', 0],
     ['compute', 0],
+    ['rentedCompute', 0],
+    ['rentCreditsToday', 0],
+    ['rentCreditsTotal', 0],
+    ['rentDay', 0],
     ['staff', 0],
     ['visitorsYesterday', 0],
     ['samples', 0],
@@ -6297,6 +7106,8 @@ export function repairGameRaw(raw: unknown): unknown {
     ['lastCharterHomeHours', 0],
     ['lastPayrollDay', -1],
     ['lastCharterWarnDay', -1],
+    ['lastLowstockHomeHours', -1],
+    ['cryoShortHours', 0],
     ['lastAttritionDay', -1],
   ];
   for (const [key, value] of numbers) {
@@ -6338,6 +7149,9 @@ export function deserializeGame(system: StarSystem, raw: unknown): GameState {
     throw new Error(`game.json 的母星序号 ${String(g.homePlanetIndex)} 越界（一共 ${system.planets.length} 颗行星）。`);
   }
   if (typeof g.epochRealMs !== 'number' || !Number.isFinite(g.epochRealMs)) throw new Error('game.json 的创世时刻不合法。');
+  if (g.pausedAtRealMs != null && (typeof g.pausedAtRealMs !== 'number' || !Number.isFinite(g.pausedAtRealMs))) {
+    throw new Error('game.json 的暂停时刻不合法。');
+  }
   if (typeof g.msPerPlanetHour !== 'number' || !(g.msPerPlanetHour! > 0)) throw new Error('game.json 的星球时长度不合法。');
   if (!g.names || typeof g.names.star !== 'string' || typeof g.names.bodies !== 'object') {
     throw new Error('game.json 的名字表不完整。');
@@ -6431,6 +7245,10 @@ export function deserializeGame(system: StarSystem, raw: unknown): GameState {
         throw new Error(`game.json 的机械臂 ${String((structure as { id?: unknown }).id)} 的白名单不合法。`);
       }
     }
+    const piped = structure as unknown as { pipesOut?: unknown };
+    if (piped.pipesOut !== undefined && (typeof piped.pipesOut !== 'string' || !piped.pipesOut)) {
+      throw new Error(`game.json 的建筑 ${String((structure as { id?: unknown }).id)} 的出口管不合法。`);
+    }
     const dutyish = structure as unknown as { habitat?: unknown; store?: unknown; sites?: unknown };
     if (dutyish.habitat !== undefined && typeof dutyish.habitat !== 'string') {
       throw new Error(`game.json 的值班终端 ${String((structure as { id?: unknown }).id)} 的居所不合法。`);
@@ -6507,7 +7325,7 @@ export function deserializeGame(system: StarSystem, raw: unknown): GameState {
   if (speed !== undefined && (typeof speed !== 'number' || !Number.isInteger(speed) || speed < MIN_SPEED || speed > MAX_SPEED)) {
     throw new Error('game.json 的时间倍速不合法：' + String(speed) + '。');
   }
-  for (const key of ['reputation', 'compute', 'staff', 'visitorsYesterday', 'lastCharterHomeHours', 'lastPayrollDay', 'lastCharterWarnDay', 'lastAttritionDay', 'lastAnimalHomeHours'] as const) {
+  for (const key of ['reputation', 'compute', 'rentedCompute', 'rentCreditsToday', 'rentCreditsTotal', 'rentDay', 'staff', 'visitorsYesterday', 'lastCharterHomeHours', 'lastPayrollDay', 'lastCharterWarnDay', 'lastAttritionDay', 'lastAnimalHomeHours', 'lastLowstockHomeHours', 'cryoShortHours'] as const) {
     const value = (g as Record<string, unknown>)[key];
     if (value !== undefined && (typeof value !== 'number' || !Number.isFinite(value))) {
       throw new Error('game.json 的 ' + key + ' 不合法：' + String(value) + '。');
@@ -6840,7 +7658,10 @@ export function waitFor(system: StarSystem, state: GameState, nowMs: number, pla
   let cur = state;
   let waited = 0;
   let reason = '';
-  const at = (h: number) => nowMs + h * state.msPerPlanetHour;
+  // 传进来的是「母星时」的步长，换算成现实毫秒必须走 realMsPerHomeHour（含倍速）。
+  // 4.7.3 之前这里直接用 msPerPlanetHour，倍速 200 时每等 1 母星时 tick 会跳过 200 小时，
+  // 各条链的 last*HomeHours 被顶到未来、delta < 0 早退，作物从此再也不长。
+  const at = (h: number) => nowMs + h * realMsPerHomeHour(state);
 
   if (until === 'arrive' && !cur.transit) {
     return { state: cur, events, advancedHomeHours: 0, reason: '你现在没有在移动，不用等。' };
@@ -6908,7 +7729,15 @@ export function waitFor(system: StarSystem, state: GameState, nowMs: number, pla
       ? `等满了 ${waited.toFixed(1)} ${state.calendar.homePlanetName}时。`
       : `等了 ${waited.toFixed(1)} ${state.calendar.homePlanetName}时也没等到（一次最多等 ${WAIT_MAX_HOME_HOURS} 母星时）。`;
   }
-  return { state: advanceHomeHours(cur, waited), events, advancedHomeHours: waited, reason };
+  let advanced = advanceHomeHours(cur, waited);
+  // 拨完时间后如果到达时刻已经过去，就地结算一次，免得「等到了」要等到下一次交互才生效。
+  if (advanced.transit && nowMs >= advanced.transit.arriveRealMs) {
+    const arrived = tick(system, advanced, nowMs);
+    addEvents(arrived.events);
+    advanced = arrived.state;
+    if (until === 'arrive') reason = '到了。';
+  }
+  return { state: advanced, events, advancedHomeHours: waited, reason };
 }
 
 // ———— 2.0.0：气体工业（火电、风电、气液转换、提取器抽气、母舰生命维持） ————
@@ -7121,7 +7950,10 @@ export function advanceIndustry(system: StarSystem, state: GameState, nowMs: num
   return { state: next, events };
 }
 
-/** 用罐装物资（目前只有液氨）：一次用 amount 罐，返还 90% 的钢瓶（向下取整）。 */
+/**
+ * 用罐装物资（目前只有液氨）：一次用 amount 罐，返还 90% 的钢瓶（向下取整）。
+ * 罐子可能堆在站点堆场上，也可能还躺在封装器里——两处合起来算，先扣堆场。
+ */
 export function useCanned(
   state: GameState,
   siteKey: string,
@@ -7132,24 +7964,47 @@ export function useCanned(
   if (resource !== 'canned_ammonia') throw new Error('这种罐装物资还不能直接用：' + resource + '。');
   const site = state.sites.find((s) => s.key === siteKey);
   if (!site) throw new Error('脚下还没有站点：液氨要施到一块地里。');
+  const sealers = state.structures.filter((s) => s.kind === 'sealer' && s.siteKey === siteKey);
   const store = state.siteStores[siteKey] ?? {};
-  const have = Math.floor(store.canned_ammonia ?? 0);
+  const pooled =
+    Math.floor(store.canned_ammonia ?? 0) +
+    sealers.reduce((sum, s) => sum + Math.floor(state.stores[s.id]?.canned_ammonia ?? 0), 0);
   const n = Math.max(1, Math.floor(amount));
-  if (have < n) throw new Error('罐装液氨不够：要 ' + n + ' 罐，只有 ' + have + ' 罐。');
-  const nextStore: Record<string, number> = { ...store, canned_ammonia: have - n };
+  if (pooled < n) throw new Error('罐装液氨不够：要 ' + n + ' 罐，只有 ' + pooled + ' 罐。');
+  let left = n;
+  const yardCans = Math.floor(store.canned_ammonia ?? 0);
+  const fromYard = Math.min(left, yardCans);
+  left -= fromYard;
+  const nextStore: Record<string, number> = { ...store, canned_ammonia: yardCans - fromYard };
   if ((nextStore.canned_ammonia ?? 0) <= 0) delete nextStore.canned_ammonia;
+  let stores = state.stores;
+  const takenFrom: string[] = [];
+  for (const sealer of sealers) {
+    if (left <= 0) break;
+    const held = Math.floor(stores[sealer.id]?.canned_ammonia ?? 0);
+    if (held <= 0) continue;
+    const take = Math.min(left, held);
+    const nextSealer: Record<string, number> = { ...stores[sealer.id], canned_ammonia: held - take };
+    if (nextSealer.canned_ammonia <= 0) delete nextSealer.canned_ammonia;
+    stores = { ...stores, [sealer.id]: nextSealer };
+    left -= take;
+    takenFrom.push(`${sealer.id} ${take} 罐`);
+  }
   const returned = Math.floor(n * CANNED_RETURN_FRACTION);
   const nutrients = site.nutrients ?? { n: 0, p: 0, k: 0, trace: 0 };
   const nextNutrients = { ...nutrients, n: round3(Math.min(1, nutrients.n + n * CANNED_AMMONIA_N)) };
   const next: GameState = {
     ...state,
     siteStores: { ...state.siteStores, [siteKey]: nextStore },
+    stores,
     sites: state.sites.map((s) => (s.key === siteKey ? { ...s, nutrients: nextNutrients } : s)),
     inventory: { ...state.inventory, cylinder: round3((state.inventory.cylinder ?? 0) + returned) },
   };
+  const where = takenFrom.length > 0 ? '（其中从封装器取了 ' + takenFrom.join('、') + '）' : '';
   return {
     state: next,
-    text: '把 ' + n + ' 罐液氨施进了这段地：氮到 ' + (nextNutrients.n * 100).toFixed(0) + '%，收回 ' + returned + ' 个空钢瓶。',
+    text:
+      '把 ' + n + ' 罐液氨施进了这段地' + where + '：氮到 ' + (nextNutrients.n * 100).toFixed(0) + '%，收回 ' + returned + ' 个空钢瓶。',
   };
 }
 
@@ -7312,7 +8167,7 @@ export const WONDER_SPECS: Record<
   silicon_valley: {
     label: '硅谷',
     charter: 'tech',
-    costKj: 4_000_000,
+    costKj: 3_000_000,
     tungsten: 300,
     homeHours: 72,
     effect: '晶圆厂的算力翻倍',
@@ -7348,11 +8203,14 @@ export function startWonder(state: GameState, id: string, nowMs: number): { stat
     throw new Error('这座奇观已经建成了。');
   }
   if (state.wonder) throw new Error('奇观工程线只有一条：先把【' + (WONDER_SPECS[state.wonder.id as WonderId]?.label ?? state.wonder.id) + '】建完。');
-  if (state.energyKj < spec.costKj) throw new Error('能量不够：' + spec.label + '要 ' + spec.costKj + ' kJ，现在 ' + Math.round(state.energyKj) + ' kJ。');
+  const sitePlanet = shipPlanetIndex(state);
+  const spendable = energyAvailable(state, sitePlanet);
+  if (spendable + 1e-9 < spec.costKj) {
+    throw new Error(`能量不够：${spec.label}要 ${spec.costKj.toLocaleString('en-US')} kJ，背包加 p${sitePlanet} 的电网只有 ${Math.round(spendable).toLocaleString('en-US')} kJ。`);
+  }
   if (state.tungsten < spec.tungsten) throw new Error('钨不够：' + spec.label + '要 ' + spec.tungsten + ' 份，现在 ' + state.tungsten + ' 份。');
   const next: GameState = {
-    ...state,
-    energyKj: state.energyKj - spec.costKj,
+    ...payEnergy(state, sitePlanet, spec.costKj, spec.label),
     tungsten: state.tungsten - spec.tungsten,
     wonder: { id, progress: 0, lastHomeHours: nowPlanetHours(state, nowMs), stagnantHomeHours: 0 },
   };

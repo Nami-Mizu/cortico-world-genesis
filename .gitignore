@@ -1,0 +1,8 @@
+node_modules/
+dist/
+*.log
+package-lock.json
+
+# 本机检查器的打包产物，不是包的一部分
+src/__check-entry.mjs
+scratch/

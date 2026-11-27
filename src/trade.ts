@@ -193,6 +193,24 @@ export function telescopeWindow(level: number): string {
   return spec ? `${String(spec.openFrom).padStart(2, '0')}:00–${String(spec.openTo).padStart(2, '0')}:00` : '';
 }
 
+/* ---------------------------------------------------------------- 云超算（算力租约） */
+
+/**
+ * 【云超算】：把计算力按母星时租给星际商人，换信用点。
+ *
+ * 这门生意在天上，所以要先有星际信道：望远镜 lv1 只是把商人喊到母星，lv2 起才聊得动「长期租约」。
+ * 租金按「点算力」算，费率随等级涨（lv2 = 8、lv3 = 10）。它换的是信用点，
+ * 和富集塔（换氘氚）、S2 机关（换 kJ）不是同一本账，所以三者能并存、靠优先级分算力。
+ */
+export const CLOUD_RENT_MIN_LEVEL = 2;
+
+/** 等级 → 每点算力的信用点。没到门槛就是 0（租不出去）。 */
+export const CLOUD_RENT_RATES: Record<number, number> = { 2: 8, 3: 10 };
+
+export function cloudRentRate(level: number): number {
+  return level >= CLOUD_RENT_MIN_LEVEL ? (CLOUD_RENT_RATES[level] ?? 0) : 0;
+}
+
 /**
  * 【火花塞】：动能发电机的产能升级。
  *
@@ -251,9 +269,11 @@ export interface BatteryLevelSpec {
 }
 
 export const BATTERY_LEVELS: BatteryLevelSpec[] = [
-  { level: 1, costKj: 120_000, homeHours: 0.5, materials: { silica: 3, fiber: 2 }, addCapacityKj: 200_000, summary: '能量上限 300,000 kJ。' },
-  { level: 2, costKj: 350_000, homeHours: 1, materials: { silica: 6, fiber: 5, lichen_acid: 0.3 }, addCapacityKj: 400_000, summary: '能量上限 700,000 kJ。' },
-  { level: 3, costKj: 800_000, homeHours: 1.5, materials: { silica: 12, fiber: 9, phycocyanin: 0.5 }, addCapacityKj: 800_000, summary: '能量上限 1,500,000 kJ。' },
+  // 每一级的造价都必须 ≤ 上一级的能量上限，否则「买不起因为装不下」，存档直接卡死。
+  // lv0 上限 100,000；lv1 上限 300,000；lv2 上限 700,000；lv3 上限 1,500,000。
+  { level: 1, costKj: 80_000, homeHours: 0.5, materials: { silica: 3, fiber: 2 }, addCapacityKj: 200_000, summary: '能量上限 300,000 kJ。' },
+  { level: 2, costKj: 240_000, homeHours: 1, materials: { silica: 6, fiber: 5, lichen_acid: 0.3 }, addCapacityKj: 400_000, summary: '能量上限 700,000 kJ。' },
+  { level: 3, costKj: 600_000, homeHours: 1.5, materials: { silica: 12, fiber: 9, phycocyanin: 0.5 }, addCapacityKj: 800_000, summary: '能量上限 1,500,000 kJ。' },
 ];
 
 export function batteryLevel(level: number): BatteryLevelSpec | null {

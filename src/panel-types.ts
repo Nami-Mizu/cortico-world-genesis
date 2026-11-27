@@ -30,6 +30,8 @@ export interface GenesisPanelClock {
 /** 面板「能量」区：储能、太阳帆数、动能发电机冷却。 */
 export interface GenesisPanelPower {
   energyKj: number;
+  /** 时间是否暂停（母星时冻结、不再推事件）。 */
+  paused?: boolean;
   /** 信用点（交易用；放在这里是为了让顶栏与概览不用再问一次商店）。 */
   credits: number;
   /** 原子打印机剩下的钨（份）。 */
@@ -56,11 +58,25 @@ export interface GenesisPanelPower {
 /** 着陆舱：一开局就摆在那儿的补给，睡着的人按 20% 消耗。 */
 export interface GenesisPanelShip {
   food: number;
+  /** 干粮 kg（4.7.0 起住人的地方也吃干粮）。 */
+  dryFood?: number;
   water: number;
   oxygen: number;
   sleepers: number;
   /** 最先见底的那样还能撑多少母星时；没人在睡就是 null。 */
   hoursLeft: number | null;
+  /** 警戒线：还能撑这么多母星时就开始提醒。 */
+  warnHours: number;
+  /** 最先见底的是哪一样。 */
+  limiting?: 'food' | 'water' | 'oxygen' | null;
+  /** 着陆舱累计断供了多少母星时（宽限期后要按层补料）。 */
+  cryoShortHours?: number;
+  /** 已经攒下的休眠损耗层数（0–5）。 */
+  debtLayers?: number;
+  /** 现在叫醒一批（最多 20 人）要先补的粮、水、氧。 */
+  reviveFood?: number;
+  reviveWater?: number;
+  reviveOxygen?: number;
 }
 
 /** 本地行星电网（整流电塔）。 */
@@ -201,6 +217,12 @@ export interface GenesisPanelCharter {
   lodges: number;
   offices: number;
   fabs: number;
+  /** 【云超算】几座、每点算力换多少信用点、今天租出去多少点 / 收到多少、累计收到多少。 */
+  clouds?: number;
+  rentRate?: number;
+  rentedToday?: number;
+  rentCreditsToday?: number;
+  rentCreditsTotal?: number;
   /** 正在建的奇观（一次只有一座）。 */
   wonder: { id: string; label: string; progress: number } | null;
   /** 已经落成的奇观。 */
@@ -220,6 +242,8 @@ export interface GenesisPanelTerritory {
 export interface GenesisPanelState {
   /** 读档失败的原因（null = 正常）。面板用它区分「没创世」与「存档坏了」。 */
   loadError?: string | null;
+  /** 最近发生的事（面板吐司用，最多 8 条）。 */
+  recentEvents?: Array<{ id: number; text: string }>;
   locked: boolean;
   card: string | null;
   planets: GenesisPlanetRow[];
@@ -286,6 +310,7 @@ export interface GenesisProtocolPanel {
     awake: number;
     dormant: number;
     food: number;
+    dryFood?: number;
     water: number;
     oxygen: number;
     hoursLeft: number;
@@ -308,6 +333,8 @@ export interface GenesisPanelHabitat {
   awake: number;
   dormant: number;
   food: number;
+  /** 干粮 kg（4.7.0 起居所也吃干粮）。 */
+  dryFood?: number;
   water: number;
   oxygen: number;
   hoursLeft: number;

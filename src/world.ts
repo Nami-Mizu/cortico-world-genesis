@@ -44,6 +44,7 @@ import {
   setGreenhouseTarget,
   coldStoresAt,
   dryFood,
+  sealerAt,
   nameBody,
   pressGenerator,
   REAL_MS_PER_HOUR,
@@ -96,6 +97,9 @@ import {
   buyCylinders,
   buyChart,
   CHART_PRICE_CREDITS,
+  CHARCOAL_PRICE_CREDITS,
+  DRY_FOOD_PRICE_CREDITS,
+  SUPPLY_KG_PER_DAY,
   ENERGY_BLOCK_CREDITS,
   ENERGY_BLOCK_KJ,
   TUNGSTEN_PRICE_CREDITS,
@@ -119,6 +123,7 @@ import {
   planetHasGrid,
   rectifierAt,
   transferGridEnergy,
+  gridTapDirection,
   tungstenCostFor,
   GRID_TAP_HOME_HOURS,
   GRID_TAP_KJ_PER_CALL,
@@ -127,6 +132,11 @@ import {
   armsInCycle,
   relinkArm,
   relinkDuty,
+  PIPE_SOURCE_KINDS,
+  setStructurePipe,
+  pipeStatusText,
+  migratePipes,
+  clampTimeAnchors,
   landingRefusal,
   withIceWater,
   structurePowered,
@@ -135,21 +145,27 @@ import {
   ARM_MAX_PER_PLANET,
   round3,
   POD_CAPACITY,
+  POD_LIMIT_LABELS,
+  POD_WARN_HOME_HOURS,
+  oxygenLiters,
   SHIP_POD_ID,
   TUNGSTEN_START,
+  isTimePaused,
+  pauseTime,
+  resumeTime,
   type GameState,
   type Location,
   type StructureRecord,
   type WaitUntil,
 } from './game.ts';
-import { sparkPlugOutputKj } from './trade.ts';
+import { sparkPlugOutputKj, telescopeLevel } from './trade.ts';
 import { orderText } from './orders.ts';
 import { CHAPTER_TITLES, protocolStatus, protocolText } from './protocol.ts';
-import { NUTRIENT_NEEDS, SPECIES, SPECIES_IDS, RESOURCE_LABELS, bagWeightKg, speciesTempLabel, type SpeciesId } from './flora.ts';
-import { CYLINDER_COST_CREDITS, RESIDENTS_PER_LABOR } from './life.ts';
+import { NUTRIENT_NEEDS, SPECIES, SPECIES_IDS, RESOURCE_LABELS, bagWeightKg, resourceLabel, speciesTempLabel, type SpeciesId } from './flora.ts';
+import { CYLINDER_COST_CREDITS, PIPE_MAX_KM, RESIDENTS_PER_LABOR, SITE_STORE_CAPACITY_KG } from './life.ts';
 import { climateAt, siteKeyOf, type Site } from './site.ts';
-import { BUY_GOODS, PREMIUM_SEED_PRICE_CREDITS, SELL_GOODS, batteryCapacityKj, buyDailyLimitFor, creditTier, dayIndexOf, fertilizerPriceKj, randomSeedPriceKj, sellPriceTable, shopOpen, shopWindowText, telescopeWindow } from './trade.ts';
-import { BUILD_SPECS, applyFertilizer, buyFertilizer, deserializeGame, serializeGame, useCanned } from './game.ts';
+import { BUY_GOODS, PREMIUM_SEED_PRICE_CREDITS, SELL_GOODS, batteryCapacityKj, buyDailyLimitFor, cloudRentRate, creditTier, dayIndexOf, fertilizerPriceKj, randomSeedPriceKj, sellPriceTable, shopOpen, shopWindowText, telescopeWindow } from './trade.ts';
+import { BUILD_SPECS, applyAsh, applyFertilizer, buyFertilizer, compostAt, deserializeGame, serializeGame, useCanned } from './game.ts';
 import { assertSave } from './schema.ts';
 import { GENERATOR_COOLDOWN_MS } from './power.ts';
 import { GameStore } from './game-store.ts';
@@ -332,10 +348,10 @@ const BUY_PARAMETERS = {
   type: 'object',
   additionalProperties: false,
   properties: {
-    kind: { type: 'string', enum: ['random', 'premium', 'giant_plant', 'broadcast_tourism', 'broadcast_tech', 'cylinder', 'energy', 'tungsten', 'chart', 'fertilizer'], description: 'fertilizer = 复合肥（按公斤，花 kJ，每买一公斤下一公斤更贵，一天 30 kg）；random = 随机基因种子（花 kJ）；premium = 高级种子（花信用点）；giant_plant = 大型植物（还没开通）；cylinder = 高强度钢瓶（花信用点，多买有折扣）；energy = 能量块（5,000 kJ，120 信用点，直接进电池不损耗）；tungsten = 钨 1 份（700 信用点）；chart = 星图（300 信用点，每天一张）：画一颗你还没见过的天体，拿到就不用等观星窗口。' },
+    kind: { type: 'string', enum: ['random', 'premium', 'giant_plant', 'broadcast_tourism', 'broadcast_tech', 'cylinder', 'energy', 'tungsten', 'charcoal', 'dry_food', 'chart', 'fertilizer'], description: 'fertilizer = 复合肥（按公斤，花 kJ，每买一公斤下一公斤更贵，一天 30 kg）；random = 随机基因种子（花 kJ）；premium = 高级种子（花信用点）；giant_plant = 大型植物（还没开通）；cylinder = 高强度钢瓶（花信用点，多买有折扣）；energy = 能量块（5,000 kJ，120 信用点，直接进电池不损耗）；tungsten = 钨 1 份（700 信用点）；charcoal = 活性炭（20 信用点/kg，每天 20 kg，进背包）；dry_food = 干粮（70 信用点/kg，每天 20 kg，进背包）；chart = 星图（300 信用点，每天一张）：画一颗你还没见过的天体，拿到就不用等观星窗口。' },
     species: { type: 'string', enum: [...SPECIES_IDS], description: '要买哪种种子（kind=random/premium 时用）。' },
     count: { type: 'number', minimum: 1, maximum: 100, description: 'kind=cylinder 时买几个。' },
-    kg: { type: 'number', minimum: 0.5, maximum: 30, description: 'kind=fertilizer 时买多少公斤（默认 5）。' },
+    kg: { type: 'number', minimum: 0.5, maximum: 30, description: 'kind=fertilizer 时买多少公斤（默认 5）；kind=charcoal/dry_food 时也是公斤（默认 1）。' },
   },
   required: ['kind'],
 } as const;
@@ -373,6 +389,22 @@ const FLORA_PARAMETERS = {
   additionalProperties: false,
   properties: {
     site: { type: 'string', description: '可选：只看这个站点。不传就列你名下所有站点的作物。' },
+  },
+} as const;
+
+const CROPS_PARAMETERS = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    site: { type: 'string', description: '可选：只看这个站点（或 planter:<id> 这只种植盆）。不传就用你脚下的站点。' },
+  },
+} as const;
+
+const PAUSE_PARAMETERS = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    run: { type: 'boolean', description: 'true = 继续；false = 暂停；不传 = 切换。' },
   },
 } as const;
 
@@ -432,6 +464,17 @@ const TOOLS_PARAMETERS = {
   additionalProperties: false,
   properties: {
     query: { type: 'string', description: '可选：工具名、中文名或关键词（比如「种地」「机械臂」「wait」）。不传给整张表。' },
+  },
+  required: [],
+} as const;
+
+const PIPE_PARAMETERS = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    from: { type: 'string', description: '哪台设备（水泵/净化器/抽氧提取器的 id）。不传就列出所有管路与状态。' },
+    to: { type: 'string', description: '接到哪：净化器 id、仓库/居所 id，或 "pod" 表示着陆舱。' },
+    clear: { type: 'boolean', description: '拆掉 from 的出口管。' },
   },
   required: [],
 } as const;
@@ -544,11 +587,11 @@ const STORE_PARAMETERS = {
   properties: {
     action: {
       type: 'string',
-      enum: ['deposit', 'withdraw', 'demolish', 'list', 'dry', 'grid', 'grid_in', 'grid_out', 'bags', 'take', 'use', 'fertilize'],
+      enum: ['deposit', 'withdraw', 'demolish', 'list', 'dry', 'grid', 'grid_in', 'grid_out', 'bags', 'take'],
       description:
-        '存 / 取 / 拆 / 只看 / 烘干 / 看本地电网 / 从电网搬电进电池 / 把电池的电送进电网 / 看终端的种子缓冲 / 从终端缓冲取一袋种子 / 用掉罐装物资（目前只有液氨，施到脚下站点补氮）。',
+        '存 / 取 / 拆 / 只看 / 烘干 / 看本地电网 / grid_in 把电搬进电池（从电网取）/ grid_out 把电池的电送进电网（存进电网）/ 看终端的种子缓冲 / 从终端缓冲取一袋种子。施肥不走这里，用 genesis_fertilize。',
     },
-    building: { type: 'string', description: '仓库、火箭或交易终端的建筑 id（除 list/grid/dry 外都必填）。' },
+    building: { type: 'string', description: '仓库、火箭、交易终端的建筑 id，或 `site:<站点key>` 表示站点堆场（要站在站点上）；除 list/grid/dry 外都必填。' },
     bag: { type: 'string', description: 'take 专用：取哪一袋（bags 列出来的 id）；不传就取最老的一袋。' },
     resource: { type: 'string', description: '资源 id：biomass / phycocyanin / silica / antifreeze / fiber / lichen_acid / ash / survey。' },
     kg: { type: 'number', description: '多少千克（deposit/withdraw 必填，> 0）。' },
@@ -925,20 +968,35 @@ export const GENESIS_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
     },
   },
   {
-    name: 'genesis_algae',
+    name: 'genesis_fertilize',
     description:
-      '拌藻肥：从一丛蓝藻里取 3 kg（至少要 5 kg 一群），给一块旱地站点补 0.02 氮和 0.005 钾（200 kJ）。' +
-      '氮只有三条路：蓝藻在湿地里长、跨格子固氮给附近的旱地，以及这个藻肥——没有别的办法补氮。',
+      '给一块站点施肥——五种料一个入口：' +
+      'material: "compost" 生物质堆肥（背包里的 kg，补磷钾与微量、不补氮，不耗时）；' +
+      '"ash" 草木灰（背包 kg，补磷钾与微量、不补氮，0.05 母星时）；' +
+      '"fertilizer" 复合肥（背包 kg，氮少、磷钾微量多）；' +
+      '"ammonia" 罐装液氨（传罐数，一罐 +0.1 氮，空钢瓶退回背包）；' +
+      '"algae" 藻肥（从一丛蓝藻取 3 kg，给旱地 +0.02 氮 +0.005 钾，200 kJ，要 colony）。' +
+      '不传 material 就列出背包里现有多少、这块地最缺哪一维。',
     tags: ['write'],
     parameters: {
       type: 'object',
       additionalProperties: false,
       properties: {
-        colony: { type: 'string', description: '哪一丛蓝藻（id）。' },
-        site: { type: 'string', description: '泼到哪块旱地站点。' },
-        colonySite: { type: 'string', description: '蓝藻所在的湿地站点。不传就自己找。' },
+        material: {
+          type: 'string',
+          enum: ['compost', 'ash', 'fertilizer', 'ammonia', 'algae'],
+          description: '用哪种料。不传就只看现状。',
+        },
+        kg: {
+          type: 'number',
+          minimum: 0,
+          description: '公斤数；material=ammonia 时是罐数。不传默认 1（algae 固定一份，取 3 kg 蓝藻）。',
+        },
+        site: { type: 'string', description: '施到哪块站点。不传就用当前/脚下站点。' },
+        colony: { type: 'string', description: 'material=algae 时：哪一丛蓝藻（id）。' },
+        colonySite: { type: 'string', description: 'material=algae 时：蓝藻所在的湿地站点，不传就自己找。' },
       },
-      required: ['colony', 'site'],
+      required: [],
     },
   },
   {
@@ -995,7 +1053,7 @@ export const GENESIS_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
   {
     name: 'genesis_tools',
     description:
-      '工具总表：全部 40 个工具各一行——做什么、关键参数、一句提醒。' +
+      '工具总表：全部 47 个工具各一行——做什么、关键参数、一句提醒。' +
       '不带 query 给整张表；带 query 就只挑和它有关的几行（工具名、中文名、关键词都行）。' +
       '忘了哪个工具叫什么、参数怎么填的时候查它。',
     tags: ['read'],
@@ -1009,6 +1067,35 @@ export const GENESIS_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
       '不传经纬度就用你脚下。',
     tags: ['write'],
     parameters: TERRITORY_PARAMETERS,
+  },
+  {
+    name: 'genesis_pipe',
+    description:
+      '接一条管路，或者拆掉重接：把水泵的出口接到净化器；把净化器的出口接到仓库、居所或着陆舱；' +
+      '把抽氧的大气提取器接到居所或着陆舱。管长最多 5 km，不能跨行星。' +
+      '水泵没接净化器就不出水，净化器没接出口就不产饮用水，抽氧提取器没接居所/着陆舱就不供氧。' +
+      '不传参数就列出每台设备的管路状态。',
+    tags: ['write'],
+    parameters: PIPE_PARAMETERS,
+  },
+  {
+    name: 'genesis_crops',
+    description:
+      '只看一个站点的作物：逐株/逐群报阶段、进度、健康、应激、生物量、能不能收。' +
+      '站点一次种满上百株时，比 genesis_flora 的全站清单省得多。' +
+      '不传 site 就用你脚下的站点；种植盆传 planter:<id>。',
+    tags: ['read'],
+    parameters: CROPS_PARAMETERS,
+  },
+  {
+    name: 'genesis_pause',
+    description:
+      '暂停或继续游戏时间：暂停后母星时停住，作物、施工、航行、事件全都冻结，' +
+      '再也不会在你忙别的事的时候弹游戏事件；继续时时钟接着暂停的那一刻走，不会凭空跳时间。' +
+      '不传参数 = 切换（暂停↔继续）；run: true 明确继续，run: false 明确暂停。' +
+      '面板顶栏也有同一个开关。',
+    tags: ['write'],
+    parameters: PAUSE_PARAMETERS,
   },
 ];
 
@@ -1036,6 +1123,10 @@ export class GenesisWorld implements World {
   private loadError: string | null = null;
   /** 面板点击期间为 true：事件只攒不推，窗口结束再合并成一条。 */
   private quiet = false;
+
+  /** 最近的事件（给面板吐司用；不依赖模型侧有没有 push 成功）。 */
+  private recentEvents: Array<{ id: number; type: string; text: string }> = [];
+  private eventSeq = 0;
   private merged: Array<{ type: string; texts: string[] }> = [];
   private lastMergedPushMs = 0;
 
@@ -1117,10 +1208,13 @@ export class GenesisWorld implements World {
       this.transplantTool(),
       this.removeTool(),
       this.breedTool(),
-      this.algaeTool(),
+      this.fertilizeTool(),
       this.inspectTool(),
       this.toolsTool(),
       this.territoryTool(),
+      this.pipeTool(),
+      this.cropsTool(),
+      this.pauseTool(),
     ];
   }
 
@@ -1149,7 +1243,7 @@ export class GenesisWorld implements World {
     };
   }
 
-  private algaeTool(): ToolDef {
+  private fertilizeTool(): ToolDef {
     return {
       ...GENESIS_TOOL_DECLS[37]!,
       handler: async (args) => {
@@ -1159,10 +1253,33 @@ export class GenesisWorld implements World {
         const system = await this.readSystem();
         if (!system || !this.game) return { text: '还没有创世。先 genesis_create。', failed: true };
         try {
-          const colonySite = typeof args.colonySite === 'string' ? args.colonySite : undefined;
-          const found = this.findPlant(this.game, args.colony, colonySite);
           const target = this.resolveSite(this.game, args.site);
-          const result = applyAlgae(system, this.game, target, found.siteKey, found.plant.id);
+          const material = String(args.material ?? '').trim();
+          if (!material) return { text: this.fertilizerSummary(this.game, target) };
+          const kg = typeof args.kg === 'number' && args.kg > 0 ? args.kg : 1;
+          if (material === 'algae') {
+            const colonySite = typeof args.colonySite === 'string' ? args.colonySite : undefined;
+            const found = this.findPlant(this.game, args.colony, colonySite);
+            const result = applyAlgae(system, this.game, target, found.siteKey, found.plant.id);
+            this.game = result.state;
+            await this.saveGame();
+            return { text: result.text };
+          }
+          let result: { state: GameState; text: string };
+          if (material === 'ammonia') {
+            result = useCanned(this.game, target, 'canned_ammonia', Math.max(1, Math.floor(kg)));
+          } else if (material === 'ash') {
+            result = applyAsh(system, this.game, target, kg);
+          } else if (material === 'compost') {
+            result = compostAt(system, this.game, target, kg);
+          } else if (material === 'fertilizer') {
+            result = applyFertilizer(system, this.game, target, kg);
+          } else {
+            return {
+              text: `不认识的肥料：${material}。可选 compost（堆肥）/ ash（草木灰）/ fertilizer（复合肥）/ ammonia（罐装液氨）/ algae（藻肥）。`,
+              failed: true,
+            };
+          }
           this.game = result.state;
           await this.saveGame();
           return { text: result.text };
@@ -1171,6 +1288,35 @@ export class GenesisWorld implements World {
         }
       },
     };
+  }
+
+  /** genesis_fertilize 不传 material 时的现状：背包里有什么、这段地缺哪一维。 */
+  private fertilizerSummary(game: GameState, siteKey: string): string {
+    const site = game.sites.find((s) => s.key === siteKey);
+    if (!site) return `没有这个站点：${siteKey}`;
+    const inv = game.inventory;
+    const sealers = game.structures.filter((s) => s.kind === 'sealer' && s.siteKey === siteKey);
+    const cans =
+      Math.floor(game.siteStores[siteKey]?.canned_ammonia ?? 0) +
+      sealers.reduce((sum, s) => sum + Math.floor(game.stores[s.id]?.canned_ammonia ?? 0), 0);
+    const n = site.nutrients ?? { n: 0, p: 0, k: 0, trace: 0 };
+    const dims: Array<[string, number]> = [
+      ['氮', n.n],
+      ['磷', n.p],
+      ['钾', n.k],
+      ['微量', n.trace],
+    ];
+    const worst = dims.slice().sort((a, b) => a[1] - b[1])[0]!;
+    return (
+      `施到 ${siteKey} 可以选五种料：\n` +
+      `  compost（生物质堆肥）：背包 ${round3(inv.biomass ?? 0)} kg\n` +
+      `  ash（草木灰）：背包 ${round3(inv.ash ?? 0)} kg\n` +
+      `  fertilizer（复合肥）：背包 ${round3(inv.fertilizer ?? 0)} kg\n` +
+      `  ammonia（罐装液氨）：这段地 ${cans} 罐\n` +
+      `  algae（藻肥）：要从一丛 5 kg 以上的蓝藻取 3 kg，给旱地补氮\n` +
+      `现在土里：氮 ${n.n}、磷 ${n.p}、钾 ${n.k}、微量 ${n.trace}；最缺的是${worst[0]}（${worst[1]}）。\n` +
+      `用法：genesis_fertilize { material: "ash", kg: 5 }。`
+    );
   }
 
   private inspectTool(): ToolDef {
@@ -1292,6 +1438,22 @@ export class GenesisWorld implements World {
       const save = await this.store.read();
       this.system = save?.system ?? null;
       this.game = this.system ? await this.games.read(this.system) : null;
+      // 旧档没有管路：给还没接出口的泵/净化器/抽氧提取器补一根最近的管子，
+      // 否则升级后水厂和供氧会突然停摆。
+      if (this.system && this.game) {
+        const migrated = migratePipes(this.system, this.game);
+        if (migrated.wired > 0) {
+          this.game = migrated.state;
+          await this.saveGame();
+        }
+        // 旧档修复：4.7.3 之前高倍速等待会把 last*HomeHours 顶到未来，
+        // 作物从此不长。这里把它们夹回现在，下一 tick 就能重新累计。
+        const fixedTime = clampTimeAnchors(this.game, nowPlanetHours(this.game, this.now()));
+        if (fixedTime.clamped.length > 0) {
+          this.game = fixedTime.state;
+          await this.saveGame();
+        }
+      }
     } catch (error) {
       // 不要静默吞掉：面板上要能看出「是没创世，还是存档坏了」。
       this.loadError = error instanceof Error ? error.message : String(error);
@@ -1341,6 +1503,8 @@ export class GenesisWorld implements World {
     }
     const transit = this.game?.transit;
     if (!transit || !this.host) return;
+    // 暂停期间不排到达定时器：到点也不该把「已到达」推给正在忙别的的模型。
+    if (this.game && isTimePaused(this.game)) return;
     const delay = Math.max(0, transit.arriveRealMs - this.now());
     this.timer = setTimeout(() => {
       this.timer = null;
@@ -1450,6 +1614,9 @@ export class GenesisWorld implements World {
     if (method === 'speed') {
       return this.speedFromPanel(args[0]);
     }
+    if (method === 'pause') {
+      return this.pauseFromPanel(args[0]);
+    }
     // 顶栏要的整份状态：升级/协议/商店/手册四个页签的载荷不是 state，靠这个补顶栏。
     if (method === 'header') {
       return this.panelState();
@@ -1488,8 +1655,11 @@ export class GenesisWorld implements World {
       throw new Error(`未知面板：${panel}`);
     }
     switch (method) {
-      case 'state':
-        return this.panelState();
+      case 'state': {
+        // 农场页会把「选中站点」传上来：作物清单只发这一站的，页面才画得动。
+        const only = typeof args[0] === 'string' ? args[0].trim() : '';
+        return this.panelState(only || undefined);
+      }
       case 'create':
         return this.createFromPanel(args[0]);
       case 'preview':
@@ -1660,12 +1830,36 @@ export class GenesisWorld implements World {
     await this.sync();
     const system = await this.readSystem();
     if (!system || !this.game) throw new Error('还没有创世。');
-    const until = typeof input === 'string' ? input : String((input as { until?: unknown } | null)?.until ?? 'dawn');
-    const waited = waitFor(system, this.game, this.now(), { until: until as never });
+    const raw = (input ?? {}) as { until?: unknown; hours?: unknown };
+    const hoursRaw = typeof raw.hours === 'number' ? raw.hours : Number(raw.hours);
+    const hours = Number.isFinite(hoursRaw) && hoursRaw > 0 ? hoursRaw : undefined;
+    const untilRaw = typeof raw.until === 'string' ? raw.until : typeof input === 'string' ? input : undefined;
+    const until = untilRaw && untilRaw !== 'hours' ? untilRaw : undefined;
+    if (hours === undefined && until === undefined) throw new Error('要么给 hours，要么给 until。');
+    const before = this.game;
+    const waited = waitFor(system, before, this.now(), { hours, until: until as never });
     this.game = waited.state;
     await this.saveGame();
     if (waited.events.length > 0) for (const event of waited.events) await this.push(event.type, event.text);
-    return { text: waited.reason, state: await this.panelState() };
+    // 等待最容易让人怀疑「什么都没发生」——把这几小时里真正变了的东西列出来。
+    const after = waited.state;
+    const lines: string[] = [];
+    const hoursPassed = Math.max(0, nowPlanetHours(after, this.now()) - nowPlanetHours(before, this.now()));
+    if (hoursPassed > 0) lines.push(`· 过了 ${hoursPassed.toFixed(2)} 母星时`);
+    const energyDelta = Math.round(after.energyKj - before.energyKj);
+    if (energyDelta !== 0) lines.push(`· 能量 ${energyDelta > 0 ? '+' : ''}${energyDelta.toLocaleString('en-US')} kJ（现在 ${Math.round(after.energyKj).toLocaleString('en-US')}）`);
+    const tungstenDelta = Math.round((after.tungsten - before.tungsten) * 100) / 100;
+    if (tungstenDelta !== 0) lines.push(`· 钨 ${tungstenDelta > 0 ? '+' : ''}${tungstenDelta} 份`);
+    const creditsDelta = Math.round(after.credits - before.credits);
+    if (creditsDelta !== 0) lines.push(`· 信用点 ${creditsDelta > 0 ? '+' : ''}${creditsDelta}`);
+    const beforeKg = Object.values(before.plants).reduce((sum, list) => sum + list.reduce((n, item) => n + item.biomassKg, 0), 0);
+    const afterKg = Object.values(after.plants).reduce((sum, list) => sum + list.reduce((n, item) => n + item.biomassKg, 0), 0);
+    const kgDelta = Math.round((afterKg - beforeKg) * 1000) / 1000;
+    if (Math.abs(kgDelta) >= 0.001) lines.push(`· 作物生物量 ${kgDelta > 0 ? '+' : ''}${kgDelta} kg`);
+    if (waited.events.length > 0) lines.push(`· 发生 ${waited.events.length} 件事`);
+    if (!Number.isFinite(after.energyKj) || after.energyKj <= 0) lines.push('· 注意：电池空了，设备正在停摆');
+    const summary = lines.length > 0 ? `\n${lines.join('\n')}` : '\n· 这一小段时间里没有数值变化——作物和工程要更久才看得出动静，可以多等几个母星时。';
+    return { text: `${waited.reason}${summary}`, state: await this.panelState() };
   }
 
 
@@ -1756,6 +1950,26 @@ export class GenesisWorld implements World {
         limitLabel: '不限量',
       },
       {
+        id: 'charcoal',
+        name: '活性炭（按公斤）',
+        priceLabel: CHARCOAL_PRICE_CREDITS.toLocaleString('en-US') + ' 信用点/kg',
+        limitLabel:
+          '今天还能买 ' +
+          Math.max(0, Math.round(SUPPLY_KG_PER_DAY * (telescopeLevel(level)?.limitFactor ?? 1)) - boughtToday('buy:charcoal')) +
+          ' kg',
+        note: '净化器要活性炭，火电站也烧它；懒得自己焖就买。',
+      },
+      {
+        id: 'dry_food',
+        name: '干粮（按公斤）',
+        priceLabel: DRY_FOOD_PRICE_CREDITS.toLocaleString('en-US') + ' 信用点/kg',
+        limitLabel:
+          '今天还能买 ' +
+          Math.max(0, Math.round(SUPPLY_KG_PER_DAY * (telescopeLevel(level)?.limitFactor ?? 1)) - boughtToday('buy:dry_food')) +
+          ' kg',
+        note: '封装器压好的口粮，存得久；断粮的时候能救急。',
+      },
+      {
         id: 'energy',
         name: '能量块（' + ENERGY_BLOCK_KJ.toLocaleString('en-US') + ' kJ）',
         priceLabel: ENERGY_BLOCK_CREDITS.toLocaleString('en-US') + ' 信用点',
@@ -1842,8 +2056,9 @@ export class GenesisWorld implements World {
         await this.saveGame();
         return { text: bought.text, state: this.shopPayload() };
       }
-      if (kind === 'tungsten' || kind === 'energy') {
-        const bought = buyMerchandise(this.game, kind, now);
+      if (kind === 'tungsten' || kind === 'energy' || kind === 'charcoal' || kind === 'dry_food') {
+        const kg = typeof input.kg === 'number' && input.kg > 0 ? input.kg : 1;
+        const bought = buyMerchandise(this.game, kind, now, kg);
         this.game = bought.state;
         await this.saveGame();
         return { text: bought.text, state: this.shopPayload() };
@@ -2058,11 +2273,15 @@ export class GenesisWorld implements World {
           id: s.id,
           kind: s.kind,
           where: s.kind === 'rocket' ? `p${s.dockedPlanetIndex ?? s.planetIndex}` : s.siteKey,
-          usedKg: Math.round(storeWeightKg(store) * 10) / 10,
+          // 封装器、炭化炉每种料各算 200 kg 上限，所以取「最满的那一种」当进度。
+          usedKg:
+            s.kind === 'sealer' || s.kind === 'kiln'
+              ? Math.round(Math.max(0, ...Object.values(store)) * 10) / 10
+              : Math.round(storeWeightKg(store) * 10) / 10,
           capKg: storeCapacityKg(s),
           contents: Object.entries(store).map(([resource, kg]) => ({
             resource,
-            name: RESOURCE_LABELS[resource as keyof typeof RESOURCE_LABELS] ?? resource,
+            name: resourceLabel(resource),
             kg,
           })),
           ...(s.kind === 'terminal'
@@ -2074,17 +2293,24 @@ export class GenesisWorld implements World {
   }
 
   /** 面板上的存/取/拆：人类点按钮走的路径，和模型工具同一套规则。 */
-  private async storeActionFromPanel(args: unknown[]): Promise<{ list: string; containers: unknown[] }> {
-    const action = String(args[0] ?? '');
-    const building = String(args[1] ?? '');
-    const resource = String(args[2] ?? '');
-    const kg = Number(args[3] ?? 0);
+  private async storeActionFromPanel(args: unknown[]): Promise<{ text: string }> {
+    // 两种调用形状都接受：面板新版传一个对象 { action, building, resource, kg|kj }，
+    // 旧版按位置传 [action, building, resource, kg]。以前只认后者，对象被 String() 成
+    // "[object Object]"，于是 action 认不出来、电网搬电搬不动。
+    const first = args[0];
+    const bag =
+      first && typeof first === 'object' && !Array.isArray(first) ? (first as Record<string, unknown>) : null;
+    const action = String((bag ? bag.action : first) ?? '').trim();
+    const building = String((bag ? bag.building : args[1]) ?? '').trim();
+    const resource = String((bag ? bag.resource : args[2]) ?? '').trim();
+    const rawKg = bag ? bag.kg ?? bag.kj : args[3];
+    const kg = Number(rawKg ?? 0);
     const synthetic: Record<string, unknown> = { action, building, resource, kg };
-    const tool = this.storeTool();
-    const result = await tool.handler(synthetic, {} as never);
+    if (Number.isFinite(kg) && kg > 0) synthetic.kj = kg;
+    const result = await this.storeTool().handler(synthetic, {} as never);
     const text = typeof result === 'string' ? result : result.text;
-    const after = await this.storeFromPanel();
-    return { ...after, list: text };
+    if (typeof result !== 'string' && result.failed) throw new Error(text);
+    return { text };
   }
 
   private async readSystem(): Promise<StarSystem | null> {
@@ -2215,7 +2441,11 @@ export class GenesisWorld implements World {
     };
   }
 
-  private async panelState(): Promise<GenesisPanelState> {
+  /**
+   * 面板整份状态。`selectedSite` 只用来裁作物清单：一个站点动辄上百株，
+   * 全塞给客户端会把整页拖垮（作物区根本来不及画）。不传就是全部站点。
+   */
+  private async panelState(selectedSite?: string): Promise<GenesisPanelState> {
     const system = await this.readSystem();
     const game = system ? this.game : null;
     const monitored = game?.monitors ?? [];
@@ -2260,6 +2490,7 @@ export class GenesisWorld implements World {
     return {
       locked: system === null,
       loadError: this.loadError,
+      recentEvents: this.recentEvents.slice(-8).map((event) => ({ id: event.id, text: event.text })),
       card: system && game ? this.monitoredReport(system, game) : null,
       planets,
       bodies,
@@ -2280,6 +2511,7 @@ export class GenesisWorld implements World {
       power: game
         ? {
             energyKj: game.energyKj,
+            paused: isTimePaused(game),
             credits: game.credits,
             tungsten: game.tungsten,
             ship: shipSupplyStatus(game),
@@ -2300,6 +2532,11 @@ export class GenesisWorld implements World {
               lodges: game.structures.filter((s) => s.kind === 'visitor_lodge').length,
               offices: game.structures.filter((s) => s.kind === 'recruit_office').length,
               fabs: game.structures.filter((s) => s.kind === 'fab').length,
+              clouds: game.structures.filter((s) => s.kind === 'cloud_cluster').length,
+              rentRate: cloudRentRate(game.upgrades.telescope ?? 0),
+              rentedToday: round1(game.rentedCompute ?? 0),
+              rentCreditsToday: game.rentCreditsToday ?? 0,
+              rentCreditsTotal: game.rentCreditsTotal ?? 0,
         wonder: game.wonder
           ? { id: game.wonder.id, label: WONDER_SPECS[game.wonder.id as keyof typeof WONDER_SPECS]?.label ?? game.wonder.id, progress: Math.round(game.wonder.progress * 100) }
           : null,
@@ -2358,22 +2595,24 @@ export class GenesisWorld implements World {
               .filter(([, n]) => n > 0)
               .map(([id, n]) => ({
                 id,
-                name: id === 'survey' ? '测绘数据' : RESOURCE_LABELS[id as keyof typeof RESOURCE_LABELS] ?? id,
+                name: id === 'survey' ? '测绘数据' : resourceLabel(id),
                 amount: n,
               })),
-            crops: Object.entries(game.plants).flatMap(([site, list]) =>
-              list.map((p) => ({
-                site,
-                id: p.id,
-                species: p.species,
-                name: SPECIES[p.species].name,
-                stage: p.stage,
-                progress: Math.round(p.progress * 100) / 100,
-                ripe: p.stage === 'ripe',
-                health: Math.round(p.health * 100) / 100,
-                dead: p.stage === 'withering' || p.health < REMOVE_MIN_HEALTH,
-              })),
-            ),
+            crops: Object.entries(game.plants)
+              .filter(([site]) => !selectedSite || site === selectedSite)
+              .flatMap(([site, list]) =>
+                list.map((p) => ({
+                  site,
+                  id: p.id,
+                  species: p.species,
+                  name: SPECIES[p.species].name,
+                  stage: p.stage,
+                  progress: Math.round(p.progress * 100) / 100,
+                  ripe: p.stage === 'ripe',
+                  health: Math.round(p.health * 100) / 100,
+                  dead: p.stage === 'withering' || p.health < REMOVE_MIN_HEALTH,
+                })),
+              ),
             bags: game.seedBags.map((b) => ({ id: b.id, name: speciesTempLabel(b.species), count: b.count, premium: b.premium })),
             planters: game.structures
               .filter((s) => s.kind === 'planter')
@@ -2421,7 +2660,7 @@ export class GenesisWorld implements World {
             const contents = Object.entries(store)
               .filter(([, kg]) => kg > 0)
               .map(([id, kg]) => ({
-                name: id === 'survey' ? '测绘数据' : RESOURCE_LABELS[id as keyof typeof RESOURCE_LABELS] ?? id,
+                name: id === 'survey' ? '测绘数据' : resourceLabel(id),
                 kg: Math.round(kg * 100) / 100,
               }));
             return {
@@ -2842,6 +3081,10 @@ export class GenesisWorld implements World {
   }
 
   private async pushNow(type: string, text: string): Promise<void> {
+    // 先记进环形缓冲：面板吐司走这条路，不依赖 host 是否存在。
+    this.eventSeq += 1;
+    this.recentEvents.push({ id: this.eventSeq, type, text });
+    if (this.recentEvents.length > 30) this.recentEvents.splice(0, this.recentEvents.length - 30);
     const host = this.host;
     if (!host) return;
     try {
@@ -3057,16 +3300,21 @@ export class GenesisWorld implements World {
       handler: async () => {
         const ready = await this.readyState();
         if ('error' in ready) return ready.error;
-        return `${this.timeLine(ready.game)}\n${this.energyLine(ready.game)}`;
+        const paused = isTimePaused(ready.game) ? '\n时间已暂停：母星时不走，要恢复用 genesis_pause { run: true }。' : '';
+        return `${this.timeLine(ready.game)}\n${this.energyLine(ready.game)}${paused}`;
       },
     };
   }
 
   private energyLine(game: GameState): string {
     const ship = shipSupplyStatus(game);
+    const limit = ship.limiting ? POD_LIMIT_LABELS[ship.limiting] : '';
     const pod =
       ship.sleepers > 0
-        ? `\n着陆舱：粮 ${ship.food} kg、水 ${ship.water} L、氧 ${ship.oxygen} kg——${ship.sleepers} 个人睡着，大约还够 ${ship.hoursLeft ?? 0} 母星时。`
+        ? `\n着陆舱：粮 ${ship.food} kg${ship.dryFood > 0 ? `（其中干粮 ${ship.dryFood} kg）` : ''}、水 ${ship.water} L、氧 ${oxygenLiters(ship.oxygen).toLocaleString('en-US')} L——${ship.sleepers} 个人睡着，大约还够 ${ship.hoursLeft ?? 0} 母星时${limit ? `（${limit}先用完）` : ''}（警戒线 ${POD_WARN_HOME_HOURS} 母星时）。` +
+          (ship.cryoShortHours > 0
+            ? `断供 ${ship.cryoShortHours} 母星时，休眠损耗 ${ship.debtLayers}/5 层；叫醒要先补 ${ship.reviveFood} kg 粮、${ship.reviveWater} L 水、${oxygenLiters(ship.reviveOxygen)} L 氧。`
+            : '')
         : '';
     return `能量：${game.energyKj.toLocaleString('en-US')} / ${energyCapOf(game).toLocaleString('en-US')} kJ · 钨：${game.tungsten} 份（${game.sails.length} 台太阳能帆）。${pod}`;
   }
@@ -3228,7 +3476,7 @@ export class GenesisWorld implements World {
             || id === 'kiln' || id === 'purifier' || id === 'sealer' || id === 'atmo_extractor'
             || id === 'habitat' || id === 'mutation_room' || id === 'cold_store' || id === 'inert_room'
             || id === 'miner' || id === 'rectifier' || id === 'terminal' || id === 'storage_terminal' || id === 'arm'
-            || id === 'planter' || id === 'fence' || id === 'scarecrow' || id === 'feed_trough' || id === 'duty' || id === 'carrier' || id === 'wind' || id === 'fire' || id === 'converter' || id === 'tour_line' || id === 'souvenir' || id === 'compute_array' || id === 'heavy_water' || id === 'enrichment') {
+            || id === 'planter' || id === 'fence' || id === 'scarecrow' || id === 'feed_trough' || id === 'duty' || id === 'carrier' || id === 'wind' || id === 'fire' || id === 'converter' || id === 'tour_line' || id === 'souvenir' || id === 'compute_array' || id === 'heavy_water' || id === 'enrichment' || id === 'cloud_cluster') {
             const rawSite = typeof args.site === 'string' ? args.site.trim() : '';
             const siteKey = rawSite.startsWith('carrier:')
               ? rawSite
@@ -3427,7 +3675,7 @@ export class GenesisWorld implements World {
   private inventoryLine(game: GameState): string {
     const parts = Object.entries(game.inventory)
       .filter(([, n]) => n > 0)
-      .map(([k, n]) => `${k === 'survey' ? '测绘数据' : RESOURCE_LABELS[k as keyof typeof RESOURCE_LABELS]} ${n}`);
+      .map(([k, n]) => `${k === 'survey' ? '测绘数据' : resourceLabel(k)} ${n}`);
     return `仓库：${parts.length > 0 ? parts.join('、') : '空'} · ${game.credits} 信用点（${creditTier(game.credits).label}）· ${Math.floor(game.energyKj)} kJ`;
   }
 
@@ -3535,9 +3783,10 @@ export class GenesisWorld implements World {
             return { text: error instanceof Error ? error.message : String(error), failed: true };
           }
         }
-        if (kind === 'energy' || kind === 'tungsten') {
+        if (kind === 'energy' || kind === 'tungsten' || kind === 'charcoal' || kind === 'dry_food') {
           try {
-            const bought = buyMerchandise(game, kind, this.now());
+            const kg = typeof args.kg === 'number' && args.kg > 0 ? args.kg : 1;
+            const bought = buyMerchandise(game, kind, this.now(), kg);
             this.game = bought.state;
             await this.saveGame();
             return `${bought.text}\n${this.inventoryLine(bought.state)}`;
@@ -3694,8 +3943,8 @@ export class GenesisWorld implements World {
     const system = this.system;
     const game = this.game;
     if (!system || !game) throw new Error('还没有创世。');
+    let next: { state: GameState; text: string } | null = null;
     try {
-      let next: { state: GameState; text: string } | null = null;
       if (method === 'sell') {
         next = sellToMerchant(game, String(args[0]) as never, Number(args[1] ?? 1), this.now());
       } else if (method === 'site') {
@@ -3740,7 +3989,10 @@ export class GenesisWorld implements World {
         next = removePlant(game, site, plantId);
       } else if (method === 'breed') {
         const found = this.findPlant(game, args[0], args[1]);
-        const partner = typeof args[2] === 'string' ? args[2] : undefined;
+        // 面板早期版本会把 'self' 当作第三个参数传进来（被当成杂交对象，报「没有那株植物 self」）。
+        // 这里统一认作自交：只有真给了另一株的 id 才算杂交。
+        const asked = typeof args[2] === 'string' ? args[2].trim() : '';
+        const partner = asked && asked !== 'self' ? asked : undefined;
         next = breedAt(game, found.siteKey, found.plant.id, partner ? 'cross' : 'self', partner);
       } else if (method === 'algae') {
         const found = this.findPlant(game, args[0]);
@@ -3782,7 +4034,11 @@ export class GenesisWorld implements World {
     } catch (error) {
       throw new Error(error instanceof Error ? error.message : String(error));
     }
-    return this.panelState();
+    // 面板动作多半会产出一句话（「苔藓自交了：得到 2 粒种子…」）。和商店/生命面板一样，
+    // 统一回 { text, state }：客户端看到 text 就先提示，再自己取一次 state 重画。
+    const snapshot = await this.panelState();
+    if (next) return { text: next.text, state: snapshot } as unknown as GenesisPanelState;
+    return snapshot;
   }
 
   /** 仓库/火箭：存、取、拆、以及一张总览。 */
@@ -3801,7 +4057,7 @@ export class GenesisWorld implements World {
           }
           if (action === 'grid_in' || action === 'grid_out') {
             const kj = typeof args.kj === 'number' ? args.kj : GRID_TAP_KJ_PER_CALL;
-            const moved = transferGridEnergy(this.system!, game, this.now(), action === 'grid_in' ? 'in' : 'out', kj);
+            const moved = transferGridEnergy(this.system!, game, this.now(), gridTapDirection(action), kj);
             this.game = moved.state;
             await this.saveGame();
             return { text: moved.text + '\n\n' + this.gridLine(this.game) };
@@ -3809,35 +4065,26 @@ export class GenesisWorld implements World {
           if (action === 'dry') {
             const siteKey = this.resolveSite(game, args.site);
             const kg = typeof args.kg === 'number' ? args.kg : 10;
-            const result = dryFood(game, siteKey, kg);
+            // 干粮只能在封装器里压：它是容器，料和成品都在它肚子里。
+            const sealer = args.building
+              ? game.structures.find((s) => s.id === String(args.building) && s.kind === 'sealer')
+              : sealerAt(game, siteKey);
+            if (!sealer) {
+              return {
+                text: '这里没有【封装器】——干粮要在封装器里压：先建一台（genesis_install id: "sealer"），把生物质放进去，再压。',
+                failed: true,
+              };
+            }
+            const result = dryFood(game, sealer.id, kg);
             this.game = result.state;
             await this.saveGame();
             return result.text + '\n\n' + this.storeList(this.game);
           }
-          if (action === 'fertilize') {
-            const siteKey = this.resolveSite(game, args.site);
-            const kg = typeof args.kg === 'number' && args.kg > 0 ? args.kg : 1;
-            try {
-              const put = applyFertilizer(this.system!, game, siteKey, kg);
-              this.game = put.state;
-              await this.saveGame();
-              return put.text;
-            } catch (error) {
-              return { text: error instanceof Error ? error.message : String(error), failed: true };
-            }
-          }
-          if (action === 'use') {
-            const resource = String(args.resource ?? '').trim();
-            const amount = typeof args.kg === 'number' && args.kg > 0 ? Math.floor(args.kg) : 1;
-            const siteKey = this.resolveSite(game, undefined);
-            try {
-              const used = useCanned(game, siteKey, resource, amount);
-              this.game = used.state;
-              await this.saveGame();
-              return used.text;
-            } catch (error) {
-              return { text: error instanceof Error ? error.message : String(error), failed: true };
-            }
+          if (action === 'fertilize' || action === 'use') {
+            return {
+              text: '施肥统一走 genesis_fertilize：material 选 compost（堆肥）/ ash（草木灰）/ fertilizer（复合肥）/ ammonia（罐装液氨）/ algae（藻肥），kg 是公斤数（液氨是罐数）。',
+              failed: true,
+            };
           }
           const building = String(args.building ?? '').trim();
           if (!building) return { text: '要指定 building（仓库或火箭的建筑 id；用 action: "list" 先看有哪些）。', failed: true };
@@ -3905,20 +4152,38 @@ export class GenesisWorld implements World {
     const pod = game.stores[SHIP_POD_ID] ?? {};
     const lines = [
       `背包：${this.inventoryLine(game)}`,
-      `着陆舱【pod】：粮 ${round3(pod.biomass ?? 0)} / ${POD_CAPACITY.biomass} kg、水 ${round3(pod.water_drink ?? 0)} / ${POD_CAPACITY.water_drink} L、氧 ${round3(pod.oxygen ?? 0)} / ${POD_CAPACITY.oxygen} kg（睡着的人先吃它；补舱用 deposit building: "pod"）`,
+      `着陆舱【pod】：粮 ${round3(pod.biomass ?? 0)} / ${POD_CAPACITY.biomass} kg + 干粮 ${round3(pod.dry_food ?? 0)} / ${POD_CAPACITY.dry_food} kg、水 ${round3(pod.water_drink ?? 0)} / ${POD_CAPACITY.water_drink} L、氧 ${oxygenLiters(pod.oxygen ?? 0).toLocaleString('en-US')} / ${oxygenLiters(POD_CAPACITY.oxygen ?? 0).toLocaleString('en-US')} L（睡着的人先吃它；补舱用 deposit building: "pod"）`,
     ];
+    // 站点的堆场：只列有东西的（空的没必要占版面）。
+    const yards = Object.entries(game.siteStores ?? {})
+      .filter(([, store]) => storeWeightKg(store) > 0)
+      .sort(([a], [b]) => a.localeCompare(b));
+    if (yards.length > 0) {
+      lines.push('站点堆场（`building: "site:<key>"`，要站在站点上存取）：');
+      for (const [key, store] of yards) {
+        const stuff =
+          Object.entries(store)
+            .filter(([, kg]) => kg > 0)
+            .map(([k, kg]) => `${resourceLabel(k)} ${round3(kg)} kg`)
+            .join('、') || '空的';
+        lines.push(`【site:${key}】${stuff}（${round3(storeWeightKg(store))} / ${SITE_STORE_CAPACITY_KG} kg）`);
+      }
+    }
     if (containers.length === 0) {
       lines.push('（还没有仓库或火箭。仓库用 genesis_install id: "warehouse" 建在陆地站点上。）');
       return lines.join('\n');
     }
     for (const c of containers) {
       const store = game.stores[c.id] ?? {};
-      const used = storeWeightKg(store);
+      // 封装器每种料各算 200 kg，所以进度取「最满的那一种」。
+      const used = c.kind === 'sealer' || c.kind === 'kiln' ? Math.max(0, ...Object.values(store)) : storeWeightKg(store);
       const cap = storeCapacityKg(c);
-      const stuff = Object.entries(store).map(([k, v]) => `${RESOURCE_LABELS[k as keyof typeof RESOURCE_LABELS] ?? k} ${v} kg`).join('、') || '空的';
+      const stuff = Object.entries(store).map(([k, v]) => `${resourceLabel(k)} ${v} kg`).join('、') || '空的';
       const where = c.kind === 'rocket' ? `停在 p${c.dockedPlanetIndex ?? c.planetIndex}` : c.siteKey;
       const drone = game.structures.some((s) => s.kind === 'drone_cluster' && s.serves === c.id) ? ' · 有无人机集群' : '';
-      lines.push(`【${c.id}】${where}${drone}：${stuff}（${used} / ${cap} kg）`);
+      const note = c.kind === 'sealer' || c.kind === 'kiln' ? '，每样各 200 kg 仓' : '';
+      const pipeNote = c.kind === 'purifier' && !c.pipesOut ? '，但没接出口管（不产水）' : '';
+      lines.push(`【${c.id}】${where}${drone}：${stuff}（${used} / ${cap} kg${note}${pipeNote}）`);
     }
     return lines.join('\n');
   }
@@ -3987,6 +4252,9 @@ export class GenesisWorld implements World {
       handler: async (args) => {
         const ready = await this.readyState();
         if ('error' in ready) return { text: ready.error, failed: true };
+        if (isTimePaused(ready.game)) {
+          return { text: '时间已暂停：等多久都不会动。要恢复用 genesis_pause { run: true }，再 genesis_wait。', failed: true };
+        }
         const hours = typeof args.hours === 'number' ? args.hours : undefined;
         const until = typeof args.until === 'string' ? (args.until as WaitUntil) : undefined;
         try {
@@ -4422,14 +4690,14 @@ export class GenesisWorld implements World {
   private sparkPlugFlavor(game: GameState): string {
     const level = game.upgrades.sparkPlug;
     if (level === 0) {
-      return '手摇曲柄转起来很吃力，火花塞早就烧蚀了——现在一次只有 5 kJ。';
+      return `手摇曲柄转起来很吃力，火花塞早就烧蚀了——现在一次只有 ${sparkPlugOutputKj(level)} kJ。`;
     }
     if (game.builds.some((b) => b.kind === 'spark_plug')) {
       return '你把手伸进发电机的腹腔，旧火花塞还卡在螺纹里。人类的工具比你的手臂细得多。';
     }
-    if (level === 1) return '换了新的火花塞，曲柄轻了一点。一次 15 kJ。';
-    if (level === 2) return '点火提前角对上了。一次 30 kJ，手背不那么酸了。';
-    return '火花塞烧得干净利落。一次 50 kJ——这台机器终于肯替你出力了。';
+    if (level === 1) return `换了新的火花塞，曲柄轻了一点。一次 ${sparkPlugOutputKj(level)} kJ。`;
+    if (level === 2) return `点火提前角对上了。一次 ${sparkPlugOutputKj(level)} kJ，手背不那么酸了。`;
+    return `火花塞烧得干净利落。一次 ${sparkPlugOutputKj(level)} kJ——这台机器终于肯替你出力了。`;
   }
 
   /** 剧情：四段，随机动核心的状态推进。 */
@@ -4527,6 +4795,23 @@ export class GenesisWorld implements World {
     return { text: '时间倍速：' + (this.game.speed ?? DEFAULT_SPEED) + ' 倍。', state: await this.panelState() };
   }
 
+  /** 暂停/继续：暂停后母星时停住、不结算、不再推事件，模型可以安心去想别的事。 */
+  private async pauseFromPanel(raw: unknown): Promise<{ text: string; state: unknown }> {
+    await this.sync();
+    if (!this.game) throw new Error('还没有创世。');
+    const want = raw === undefined || raw === null ? !isTimePaused(this.game) : Boolean(raw);
+    const next = want ? pauseTime(this.game, this.now()) : resumeTime(this.game, this.now());
+    if (next !== this.game) {
+      this.game = next;
+      await this.saveGame();
+    }
+    this.schedule();
+    return {
+      text: isTimePaused(this.game) ? '时间已暂停：母星时停住，游戏事件也不会再打扰。' : '时间继续走了。',
+      state: await this.panelState(),
+    };
+  }
+
   private wonderTool(): ToolDef {
     return {
       ...GENESIS_TOOL_DECLS[41]!,
@@ -4605,6 +4890,143 @@ export class GenesisWorld implements World {
         }
       },
     };
+  }
+
+  /** 接/拆管路：不传 from 就列出所有出口与状态。 */
+  private pipeTool(): ToolDef {
+    return {
+      ...GENESIS_TOOL_DECLS[44]!,
+      handler: async (args) => {
+        const ready = await this.readyState();
+        if ('error' in ready) return { text: ready.error, failed: true };
+        await this.sync();
+        const system = await this.readSystem();
+        if (!system || !this.game) return { text: '还没有创世。先 genesis_create。', failed: true };
+        const game = this.game;
+        const fromId = typeof args.from === 'string' && args.from.trim() !== '' ? args.from.trim() : undefined;
+        if (!fromId) {
+          const sources = game.structures.filter((s) => PIPE_SOURCE_KINDS.includes(s.kind));
+          if (sources.length === 0) {
+            return { text: '还没有水泵、净化器或大气提取器。先建一台，再接管路。' };
+          }
+          return {
+            text: `管路（管长 ≤ ${PIPE_MAX_KM} km）：\n${sources.map((s) => `- ${pipeStatusText(system, game, s)}`).join('\n')}\n接法：genesis_pipe { from: "<设备 id>", to: "<目标 id 或 pod>" }；拆掉：{ from, clear: true }。`,
+          };
+        }
+        const clear = args.clear === true;
+        const toId = typeof args.to === 'string' && args.to.trim() !== '' ? args.to.trim() : undefined;
+        if (!clear && !toId) {
+          return { text: '要接到哪？传 to（目标建筑 id，或 "pod" 表示着陆舱）；要拆掉就传 clear: true。', failed: true };
+        }
+        try {
+          const result = setStructurePipe(system, game, fromId, clear ? undefined : toId);
+          this.game = result.state;
+          await this.saveGame();
+          const from = result.state.structures.find((s) => s.id === fromId);
+          const status = from ? pipeStatusText(system, result.state, from) : fromId;
+          return { text: `${result.text}\n${status}` };
+        } catch (error) {
+          return { text: errorText(error), failed: true };
+        }
+      },
+    };
+  }
+
+  /** 只看一个站点的作物：站点种满时，比全站清单省得多。 */
+  private cropsTool(): ToolDef {
+    return {
+      ...GENESIS_TOOL_DECLS[45]!,
+      handler: async (args) => {
+        const ready = await this.readyState();
+        if ('error' in ready) return { text: ready.error, failed: true };
+        const { game } = ready;
+        const asked = typeof args.site === 'string' ? args.site.trim() : '';
+        let siteKey: string;
+        if (asked) {
+          if (!this.isKnownPlantSite(game, asked)) return { text: `没有这个站点：${asked}`, failed: true };
+          siteKey = asked;
+        } else {
+          const here = this.currentSiteKey(game);
+          if (!here) {
+            const keys = game.sites.map((s) => s.key);
+            return {
+              text:
+                keys.length === 0
+                  ? '还没有站点。先走到一块陆地上用 genesis_site 建一座，再 genesis_plant 种下去。'
+                  : `你脚下没有站点。传 site 指定一个：${keys.join('、')}（genesis_flora 能看全部）。`,
+              failed: true,
+            };
+          }
+          siteKey = here;
+        }
+        return this.cropsLines(game, siteKey);
+      },
+    };
+  }
+
+  /** 暂停/继续：模型忙别的事情时先把时间冻住，免得游戏事件把人叫回来。 */
+  private pauseTool(): ToolDef {
+    return {
+      ...GENESIS_TOOL_DECLS[46]!,
+      handler: async (args) => {
+        const ready = await this.readyState();
+        if ('error' in ready) return { text: ready.error, failed: true };
+        const game = this.game as GameState;
+        const asked = args.run;
+        // run: true 是「继续」，所以这里算的是「要不要暂停」，取反。
+        const wantPaused = typeof asked === 'boolean' ? !asked : !isTimePaused(game);
+        const next = wantPaused ? pauseTime(game, this.now()) : resumeTime(game, this.now());
+        if (next !== game) {
+          this.game = next;
+          await this.saveGame();
+        }
+        this.schedule();
+        const clock = timeText(this.game as GameState, this.now());
+        return {
+          text: isTimePaused(this.game as GameState)
+            ? `时间已暂停（${clock}）：作物、施工、航行、事件全部冻结；要恢复用 genesis_pause { run: true }。`
+            : `时间继续走了（${clock}）。`,
+        };
+      },
+    };
+  }
+
+  private isKnownPlantSite(game: GameState, key: string): boolean {
+    if (key.startsWith('planter:')) {
+      const id = key.slice('planter:'.length);
+      return game.structures.some((s) => s.kind === 'planter' && s.id === id);
+    }
+    return game.sites.some((s) => s.key === key);
+  }
+
+  /** 单站点作物清单：逐株报状态，并给「下一步用哪个工具」。 */
+  private cropsLines(game: GameState, siteKey: string): string {
+    const label = siteKey.startsWith('planter:') ? `种植盆 ${siteKey.slice('planter:'.length)}` : siteKey;
+    const plants = game.plants[siteKey] ?? [];
+    if (plants.length === 0) {
+      return `【${label}】还没有作物。用 genesis_plant 种一袋种子（一袋 5 粒/5 群），种子袋在 genesis_flora 里看。`;
+    }
+    const ripe = plants.filter((p) => p.stage === 'ripe').length;
+    const stressed = plants.filter((p) => p.stress).length;
+    const dead = plants.filter((p) => p.stage === 'withering' || p.health < REMOVE_MIN_HEALTH).length;
+    const head =
+      `【${label}】${plants.length} 株/群 · 可收 ${ripe}` +
+      `${stressed > 0 ? ` · 应激 ${stressed}` : ''}${dead > 0 ? ` · 枯死/待拔 ${dead}` : ''}`;
+    const rows = plants.map((plant) => {
+      const spec = SPECIES[plant.species];
+      const stage =
+        plant.stage === 'ripe' ? '结实' : plant.stage === 'vegetative' ? '生长' : plant.stage === 'withering' ? '枯死' : '种子';
+      return (
+        `  ${plant.id} · ${spec.name} · ${stage} ${(plant.progress * 100).toFixed(0)}%` +
+        ` · 健康 ${plant.health}${plant.stress ? '（应激）' : ''} · ${plant.biomassKg} kg` +
+        `${plant.stage === 'ripe' ? ' · 能收了' : ''}`
+      );
+    });
+    return [
+      head,
+      ...rows,
+      '收：genesis_harvest { plant: "<id>" }；看详情：genesis_inspect { plant: "<id>" }；留种：genesis_breed；移栽/拔掉：genesis_transplant / genesis_remove。',
+    ].join('\n');
   }
 
   private transplantTool(): ToolDef {

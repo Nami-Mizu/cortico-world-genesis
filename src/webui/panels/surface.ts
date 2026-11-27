@@ -166,6 +166,8 @@ const panel: WebUiPanel = {
     });
     const lookButton = ctx.ui.button(t.lookHere, { size: 'sm', onClick: () => void run('look', []) });
     const waitButton = ctx.ui.button('等 1 时', { size: 'sm', onClick: () => void run('wait', [{ until: 'hours', hours: 1 }], true) });
+    const waitSixButton = ctx.ui.button('等 6 时', { size: 'sm', onClick: () => void run('wait', [{ until: 'hours', hours: 6 }], true) });
+    const waitDayButton = ctx.ui.button('等 1 日', { size: 'sm', onClick: () => void run('wait', [{ until: 'hours', hours: 24 }], true) });
     const noonButton = ctx.ui.button('等到中午', { size: 'sm', onClick: () => void run('wait', [{ until: 'noon' }], true) });
     const veinsButton = ctx.ui.button('探矿脉', { size: 'sm', onClick: () => void run('veins', []) });
     const surveyButton = ctx.ui.button('测绘一圈', { size: 'sm', onClick: () => void run('survey', [], true) });
@@ -174,7 +176,7 @@ const panel: WebUiPanel = {
     const travel = ctx.ui.h('div', 'gx-row');
     travel.append(ctx.ui.h('span', 'gx-k', '去哪'), latInput, lonInput, goButton, hereButton);
     const quick = ctx.ui.h('div', 'gx-row');
-    quick.append(lookButton, waitButton, noonButton, veinsButton, surveyButton, stargazeButton);
+    quick.append(lookButton, waitButton, waitSixButton, waitDayButton, noonButton, veinsButton, surveyButton, stargazeButton);
     cardAct.append(travel, quick);
 
     const load = async (): Promise<void> => {
