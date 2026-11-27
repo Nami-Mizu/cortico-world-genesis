@@ -58,6 +58,7 @@ const KINDS: Array<[string, string]> = [
   ['heavy_water', '重水提取器（科技）'],
   ['enrichment', '富集塔（科技）'],
   ['cloud_cluster', '云超算（科技）'],
+  ['transfer_pump', '动力泵'],
   ['', '安装件（不进施工队列，装完立即可用）'],
   ['sail', '太阳能帆'],
   ['monitor', '环境监测器'],

@@ -1,6 +1,6 @@
 {
   "name": "cortico-world-genesis",
-  "version": "4.7.3",
+  "version": "4.8.0",
   "type": "module",
   "description": "给 Agent 一颗物理自洽、一次性创世的星球：种子与少量旋钮生成恒星系与行星属性。",
   "license": "MIT",

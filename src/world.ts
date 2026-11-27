@@ -136,6 +136,7 @@ import {
   setStructurePipe,
   pipeStatusText,
   migratePipes,
+  migrateYardFluids,
   clampTimeAnchors,
   landingRefusal,
   withIceWater,
@@ -472,9 +473,10 @@ const PIPE_PARAMETERS = {
   type: 'object',
   additionalProperties: false,
   properties: {
-    from: { type: 'string', description: '哪台设备（水泵/净化器/抽氧提取器的 id）。不传就列出所有管路与状态。' },
-    to: { type: 'string', description: '接到哪：净化器 id、仓库/居所 id，或 "pod" 表示着陆舱。' },
-    clear: { type: 'boolean', description: '拆掉 from 的出口管。' },
+    from: { type: 'string', description: '哪台设备（水泵/净化器/抽氧提取器/动力泵的 id）。不传就列出所有管路与状态。' },
+    to: { type: 'string', description: '接到哪：净化器 id、仓库/居所 id，或 "pod" 表示着陆舱；动力泵的进口还可以接容器或产水设备。' },
+    clear: { type: 'boolean', description: '拆掉 from 这根管（默认出口管；input: true 时拆进口管）。' },
+    input: { type: 'boolean', description: '只对动力泵：true = 接/拆进口管（从哪抽），不传 = 出口管（往哪送）。' },
   },
   required: [],
 } as const;
@@ -500,7 +502,7 @@ const INSTALL_PARAMETERS = {
         'pump', 'warehouse', 'drone_cluster', 'rocket', 'kiln', 'purifier', 'sealer', 'atmo_extractor',
         'habitat', 'mutation_room', 'cold_store', 'inert_room', 'setpoint', 'miner', 'rectifier', 'terminal',
         'storage_terminal', 'arm', 'planter', 'duty', 'fence', 'scarecrow', 'feed_trough',
-        'carrier', 'wind', 'fire', 'converter',
+        'carrier', 'wind', 'fire', 'converter', 'transfer_pump',
       ],
       description:
         '装什么：monitor=环境监测器（150,000 kJ）；counter=凌日计数器；sail=太阳能帆（6,000 kJ，建在脚下这块陆地上，产量按经纬度算）；' +
@@ -525,6 +527,8 @@ const INSTALL_PARAMETERS = {
         '建在气态/冰巨星的等气压面上（挂在母舰、site 写 carrier:<母舰 id>）则按风速折算，最低 1,800、最高 9,000——母舰上装一台就能自己供电）。' +
         'fire=火力发电站（8,000 kJ + 1 份钨；烧生物质/纤维/木炭/干粮，40 kg/母星时，灰进自带灰仓（200 kg）。不能再从背包直接烧生物质，要发电就得建它）。' +
         'converter=气液转换机（45,000 kJ + 3 份钨；按 recipes 白名单把 gas 变 liquid：ammonia/methane/oxygen）。' +
+        'transfer_pump=动力泵（120,000 kJ + 2 份钨；两个口：进口从一处抽、出口往另一处送，200 kg/母星时，60 kJ/母星时；' +
+        '用来把水/氧这类只能装在容器里的东西从仓库搬到另一个站点或居所，跨站点也就靠它——机械臂只搬散货）。' +
         'duty=值班终端（30,000 kJ + 1 份钨，只能建在陆地；绑一座居所 + 一个仓库 + 最多 6 个站点，以终端为圆心都在 5 km 内；' +
         '居所里每 5 个人算一份人手，自动收成熟作物（这份人手照看的站点多收 8%／份，单站封顶 40%）、从值班仓库取种子补种、' +
         '取生物质补最缺的养分（氮除外）；没有值班终端，人只吃饭不干活；改绑定用 genesis_duty）。',
@@ -1451,6 +1455,12 @@ export class GenesisWorld implements World {
         const fixedTime = clampTimeAnchors(this.game, nowPlanetHours(this.game, this.now()));
         if (fixedTime.clamped.length > 0) {
           this.game = fixedTime.state;
+          await this.saveGame();
+        }
+        // 4.8.0 起堆场不收水、饮用水和氧气：旧档里还剩的搬进同站点仓库，没仓库的就清掉。
+        const fixedFluids = migrateYardFluids(this.game);
+        if (fixedFluids.movedKg > 0 || fixedFluids.droppedKg > 0) {
+          this.game = fixedFluids.state;
           await this.saveGame();
         }
       }
@@ -3476,7 +3486,7 @@ export class GenesisWorld implements World {
             || id === 'kiln' || id === 'purifier' || id === 'sealer' || id === 'atmo_extractor'
             || id === 'habitat' || id === 'mutation_room' || id === 'cold_store' || id === 'inert_room'
             || id === 'miner' || id === 'rectifier' || id === 'terminal' || id === 'storage_terminal' || id === 'arm'
-            || id === 'planter' || id === 'fence' || id === 'scarecrow' || id === 'feed_trough' || id === 'duty' || id === 'carrier' || id === 'wind' || id === 'fire' || id === 'converter' || id === 'tour_line' || id === 'souvenir' || id === 'compute_array' || id === 'heavy_water' || id === 'enrichment' || id === 'cloud_cluster') {
+            || id === 'planter' || id === 'fence' || id === 'scarecrow' || id === 'feed_trough' || id === 'duty' || id === 'carrier' || id === 'wind' || id === 'fire' || id === 'converter' || id === 'tour_line' || id === 'souvenir' || id === 'compute_array' || id === 'heavy_water' || id === 'enrichment' || id === 'cloud_cluster' || id === 'transfer_pump') {
             const rawSite = typeof args.site === 'string' ? args.site.trim() : '';
             const siteKey = rawSite.startsWith('carrier:')
               ? rawSite
@@ -4904,13 +4914,14 @@ export class GenesisWorld implements World {
         if (!system || !this.game) return { text: '还没有创世。先 genesis_create。', failed: true };
         const game = this.game;
         const fromId = typeof args.from === 'string' && args.from.trim() !== '' ? args.from.trim() : undefined;
+        const side: 'out' | 'in' = args.input === true ? 'in' : 'out';
         if (!fromId) {
-          const sources = game.structures.filter((s) => PIPE_SOURCE_KINDS.includes(s.kind));
+          const sources = game.structures.filter((s) => PIPE_SOURCE_KINDS.includes(s.kind) || s.kind === 'transfer_pump');
           if (sources.length === 0) {
-            return { text: '还没有水泵、净化器或大气提取器。先建一台，再接管路。' };
+            return { text: '还没有水泵、净化器、大气提取器或动力泵。先建一台，再接管路。' };
           }
           return {
-            text: `管路（管长 ≤ ${PIPE_MAX_KM} km）：\n${sources.map((s) => `- ${pipeStatusText(system, game, s)}`).join('\n')}\n接法：genesis_pipe { from: "<设备 id>", to: "<目标 id 或 pod>" }；拆掉：{ from, clear: true }。`,
+            text: `管路（管长 ≤ ${PIPE_MAX_KM} km）：\n${sources.map((s) => `- ${pipeStatusText(system, game, s)}`).join('\n')}\n接法：genesis_pipe { from: "<设备 id>", to: "<目标 id 或 pod>" }；动力泵进口加 input: true；拆掉：{ from, clear: true }。`,
           };
         }
         const clear = args.clear === true;
@@ -4919,7 +4930,7 @@ export class GenesisWorld implements World {
           return { text: '要接到哪？传 to（目标建筑 id，或 "pod" 表示着陆舱）；要拆掉就传 clear: true。', failed: true };
         }
         try {
-          const result = setStructurePipe(system, game, fromId, clear ? undefined : toId);
+          const result = setStructurePipe(system, game, fromId, clear ? undefined : toId, side);
           this.game = result.state;
           await this.saveGame();
           const from = result.state.structures.find((s) => s.id === fromId);

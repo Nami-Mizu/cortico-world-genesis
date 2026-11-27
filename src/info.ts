@@ -93,13 +93,13 @@ const BUILDING_NOTES: Record<string, Note> = {
   pump: {
     about: '从有水的格子里抽水，打进净化器的原水缓冲。',
     usage: '建在有水的站点（湖、海、湿地），再用 `genesis_pipe { from: "<泵 id>", to: "<净化器 id>" }` 把出口接到 5 km 内的净化器。',
-    pitfalls: '旱地站点抽不到水；出口只能接净化器（不能直接接仓库/居所），没接就不出水。',
+    pitfalls: '旱地站点抽不到水；出口只能接净化器（不能直接接仓库/居所），没接就不出水；要跨站点搬水，用【动力泵】。',
   },
   warehouse: {
     aliases: ['仓', 'wh'],
-    about: '放散货和种子袋的通用容器，腐烂 ×1.5（比站点堆场快）。',
-    usage: '`genesis_install { id: "warehouse" }`；`genesis_store` 存取；无人机、机械臂、值班终端都拿它当终点。',
-    pitfalls: '不是冷库——生鲜放久了会烂；种子袋占袋位，20 袋满了就塞不进新的。',
+    about: '放散货和种子袋的通用容器，腐烂 ×1.5（比站点堆场快）；另有一间湿区：水/饮用水各 300 L、氧气 60 kg（42,000 L）、氧气瓶 12 瓶。',
+    usage: '`genesis_install { id: "warehouse" }`；`genesis_store` 存取；无人机、机械臂、值班终端都拿它当终点。水、饮用水和氧气只能装在容器里——仓库、居所、着陆舱，倒不到露天堆场上。',
+    pitfalls: '不是冷库——生鲜放久了会烂；种子袋占袋位，20 袋满了就塞不进新的；湿区按种类各算额度，不是共享一个大池子。',
   },
   drone_cluster: {
     aliases: ['无人机', 'drone'],
@@ -121,7 +121,7 @@ const BUILDING_NOTES: Record<string, Note> = {
   },
   purifier: {
     about: '把泵打来的原水净化成能喝的饮用水，产进接好的仓库/居所/着陆舱。',
-    usage: '先用 `genesis_pipe { from: "<净化器 id>", to: "<仓库或居所 id>/<pod>" }` 接出口；原水从自己的 200 kg 缓冲取（旧档会从站点堆场取）。',
+    usage: '先用 `genesis_pipe { from: "<净化器 id>", to: "<仓库或居所 id>/<pod>" }` 接出口；原水先取自己的 200 kg 缓冲，不够再取同站点仓库里的水，最后才是堆场（旧档）。',
     pitfalls: '很耗电；没接出口、没原水或没活性炭就空转。',
   },
   sealer: {
@@ -198,6 +198,12 @@ const BUILDING_NOTES: Record<string, Note> = {
     about: `科技线的现金流：把计算力按母星时租给星际商人，每点 ${CLOUD_RENT_RATES[2]}–${CLOUD_RENT_RATES[3]} 信用点（望远镜 lv2/lv3）。`,
     usage: '`genesis_install { id: "cloud_cluster" }`（600,000 kJ + 40 份钨 + 4 母星时）；先买技术星系执照，望远镜修到 lv2 才租得出去。',
     pitfalls: `每座每小时最多租 ${CLOUD_COMPUTE_PER_HOUR} 点、一颗星最多 ${CLOUD_MAX_PER_PLANET} 座、要 ${CLOUD_STAFF_NEEDED} 名在册员工看着；算力先供富集塔，再出租，剩下的才给 S2 机关。`,
+  },
+  transfer_pump: {
+    aliases: ['动力泵', '跨站搬水', '搬氧'],
+    about: '两个口的搬运工：进口从一处抽，出口往另一处送，200 kg/母星时、60 kJ/母星时。散货走机械臂，水/氧这种只能装容器里的东西走它。',
+    usage: '`genesis_install { id: "transfer_pump" }`（120,000 kJ + 2 份钨）；`genesis_pipe { from: "<泵 id>", to: "<仓库/居所/pod>", input: true }` 接进口，`genesis_pipe { from, to }` 接出口——两头都接上才开搬。',
+    pitfalls: '两头都在 5 km 内、同一颗行星；进口不能接交易终端；只搬水、饮用水和氧气，散货它不管。',
   },
 };
 

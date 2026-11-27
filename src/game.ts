@@ -495,6 +495,7 @@ export interface StructureRecord {
   | 'heavy_water'
   | 'enrichment'
   | 'cloud_cluster'
+  | 'transfer_pump'
     | 'duty'
   | 'fence'
   | 'scarecrow'
@@ -539,6 +540,11 @@ export interface StructureRecord {
    * 着陆舱不是建筑，用 `pod` 这个固定 id 表示。
    */
   pipesOut?: string;
+  /**
+   * 动力泵的进料口：它从哪一座容器/设备抽液体或气体（仓库、居所、着陆舱，或泵/净化器/提取器的出口）。
+   * 只有动力泵用这个字段；别的设备的接入侧由产出方自己决定。
+   */
+  pipesIn?: string;
   /** 上次报「环路」是哪一天（同一组环一天只报一次）。 */
   lastCycleWarnDay?: number;
   /** 空天母舰：住着几个人（最大 CARRIER_CREW_CAP）。 */
@@ -1778,17 +1784,22 @@ export function relinkArm(
 
 // —— 管路：泵 → 净化器 → 仓库/居所/着陆舱；抽氧提取器 → 居所/着陆舱 ——
 
-/** 有出口管的建筑：水泵、净化器、抽氧的大气提取器。 */
+/** 有出口管的建筑：水泵、净化器、抽氧的大气提取器。动力泵的进出口另算（见下）。 */
 export const PIPE_SOURCE_KINDS: readonly string[] = ['pump', 'purifier', 'atmo_extractor'];
 
 /** 着陆舱不是建筑，用这个固定 id 当管路终点（与 SHIP_POD_ID 同值，测试里有断言锁着）。 */
 export const PIPE_POD_TARGET = 'pod';
+
+/** 动力泵的进口能接什么：容器（仓库/居所/着陆舱）或这些设备的产出仓。 */
+export const PIPE_INPUT_SOURCE_KINDS: readonly string[] = ['transfer_pump', 'pump', 'purifier', 'atmo_extractor'];
 
 /** 这台设备的出口能接哪些目标（按建筑种类）。 */
 export function pipeTargetsFor(kind: StructureRecord['kind']): string[] {
   if (kind === 'pump') return ['purifier'];
   if (kind === 'purifier') return [...STORAGE_KINDS, 'habitat', PIPE_POD_TARGET];
   if (kind === 'atmo_extractor') return ['habitat', PIPE_POD_TARGET];
+  // 动力泵的出口：能装液体/气体的容器，或净化器的进水缓冲。
+  if (kind === 'transfer_pump') return [...STORAGE_KINDS, 'habitat', 'purifier', PIPE_POD_TARGET];
   return [];
 }
 
@@ -1797,6 +1808,9 @@ export function pipeRuleText(from: StructureRecord): string {
   if (from.kind === 'pump') return '水泵的出口只能接净化器：抽上来的原水得先净化才能喝。';
   if (from.kind === 'purifier') return '净化器的出口只能接仓库、居所或着陆舱。';
   if (from.kind === 'atmo_extractor') return '抽氧的提取器只能接居所或着陆舱：氧气要直接供到人在的地方。';
+  if (from.kind === 'transfer_pump') {
+    return '动力泵的出口只能接容器（仓库、居所、着陆舱）或净化器的进水口；进口只能接容器或水泵/净化器/提取器的产出仓。';
+  }
   return `${BUILD_SPECS[from.kind].label}没有出口管。`;
 }
 
@@ -1819,9 +1833,39 @@ function pipeDistanceKm(system: StarSystem, state: GameState, from: StructureRec
   return surfaceDistanceKm(a.latDeg, a.lonDeg, b.latDeg, b.lonDeg, planet.radiusEarth * 6371);
 }
 
-/** 检查一根管路是否合法（接上与迁移共用）。 */
-export function assertPipeWiring(system: StarSystem, state: GameState, from: StructureRecord, toId: string): void {
-  if (!PIPE_SOURCE_KINDS.includes(from.kind)) throw new Error(pipeRuleText(from));
+/** 检查一根管路是否合法（接上与迁移共用）；`side` 是动力泵的进口/出口，其余设备只有出口。 */
+export function assertPipeWiring(
+  system: StarSystem,
+  state: GameState,
+  from: StructureRecord,
+  toId: string,
+  side: 'out' | 'in' = 'out',
+): void {
+  if (side === 'in') {
+    if (from.kind !== 'transfer_pump') throw new Error(`${BUILD_SPECS[from.kind].label}没有进口管。`);
+    if (toId === PIPE_POD_TARGET) {
+      if (from.planetIndex !== state.homePlanetIndex) {
+        throw new Error(`着陆舱停在母星（${state.homePlanetIndex} 号星）上，${from.planetIndex} 号星上的动力泵接不过去。`);
+      }
+      return;
+    }
+    const to = state.structures.find((s) => s.id === toId);
+    if (!to) throw new Error(`没有这座建筑：${toId}`);
+    if (to.id === from.id) throw new Error('进口不能接自己。');
+    const ok = (STORAGE_KINDS as readonly string[]).includes(to.kind)
+      || to.kind === 'habitat'
+      || PIPE_INPUT_SOURCE_KINDS.includes(to.kind);
+    if (!ok) throw new Error('动力泵的进口只能接仓库、居所、着陆舱，或水泵/净化器/提取器的产出仓。');
+    if (to.planetIndex !== from.planetIndex) {
+      throw new Error(`管路不过行星：动力泵在 ${from.planetIndex} 号星，${toId} 在 ${to.planetIndex} 号星。`);
+    }
+    const km = pipeDistanceKm(system, state, from, to);
+    if (Number.isFinite(km) && km > PIPE_MAX_KM + 1e-9) {
+      throw new Error(`管路接不到 ${toId}：两边隔了 ${km.toFixed(1)} km，一根管子最多 ${PIPE_MAX_KM} km——把设备挪近一点。`);
+    }
+    return;
+  }
+  if (!PIPE_SOURCE_KINDS.includes(from.kind) && from.kind !== 'transfer_pump') throw new Error(pipeRuleText(from));
   const gas = from.extractGas ?? 'oxygen';
   if (from.kind === 'atmo_extractor' && gas !== 'oxygen') {
     throw new Error('这台提取器抽的是氨/甲烷，产出走母舰货舱，不用接管路。');
@@ -1848,37 +1892,46 @@ export function assertPipeWiring(system: StarSystem, state: GameState, from: Str
   }
 }
 
-/** 给一台设备接上/拆掉出口管（`toId` 传 undefined 就是拆掉）。 */
+/** 给一台设备接上/拆掉管路（`toId` 传 undefined 就是拆掉）；`side` 只对动力泵有意义。 */
 export function setStructurePipe(
   system: StarSystem,
   state: GameState,
   fromId: string,
   toId: string | undefined,
+  side: 'out' | 'in' = 'out',
 ): { state: GameState; text: string } {
   const from = state.structures.find((s) => s.id === fromId);
   if (!from) throw new Error(`没有这座建筑：${fromId}`);
-  if (!PIPE_SOURCE_KINDS.includes(from.kind)) throw new Error(pipeRuleText(from));
+  if (!PIPE_SOURCE_KINDS.includes(from.kind) && from.kind !== 'transfer_pump') throw new Error(pipeRuleText(from));
   const label = BUILD_SPECS[from.kind].label;
+  const sideName = side === 'in' ? '进口管' : '出口管';
+  const field = side === 'in' ? 'pipesIn' : 'pipesOut';
   if (toId === undefined) {
-    if (!from.pipesOut) return { state, text: `${fromId}（${label}）本来就没接出口管。` };
+    if (!from[field]) return { state, text: `${fromId}（${label}）本来就没接${sideName}。` };
     const next: StructureRecord = { ...from };
-    delete next.pipesOut;
+    delete next[field];
     return {
       state: { ...state, structures: state.structures.map((s) => (s.id === fromId ? next : s)) },
-      text: `拆掉了 ${fromId}（${label}）的出口管。`,
+      text: `拆掉了 ${fromId}（${label}）的${sideName}。`,
     };
   }
-  assertPipeWiring(system, state, from, toId);
-  const next: StructureRecord = { ...from, pipesOut: toId };
+  assertPipeWiring(system, state, from, toId, side);
+  const next: StructureRecord = { ...from, [field]: toId };
   return {
     state: { ...state, structures: state.structures.map((s) => (s.id === fromId ? next : s)) },
-    text: `接好了：${fromId}（${label}）→ ${pipeTargetLabel(state, toId)}。`,
+    text: `接好了：${fromId}（${label}）的${sideName} → ${pipeTargetLabel(state, toId)}。`,
   };
 }
 
 /** 一台设备的管路状态文案。 */
 export function pipeStatusText(system: StarSystem, state: GameState, from: StructureRecord): string {
   const label = BUILD_SPECS[from.kind].label;
+  if (from.kind === 'transfer_pump') {
+    const inTxt = from.pipesIn ? pipeTargetLabel(state, from.pipesIn) : '还没接进口';
+    const outTxt = from.pipesOut ? pipeTargetLabel(state, from.pipesOut) : '还没接出口';
+    const hint = from.pipesIn && from.pipesOut ? '' : '——两头都接上才会开始搬。';
+    return `${from.id}（${label}）进口 → ${inTxt}，出口 → ${outTxt}${hint}`;
+  }
   if (!PIPE_SOURCE_KINDS.includes(from.kind)) return `${from.id}（${label}）没有出口管。`;
   if (from.kind === 'atmo_extractor' && (from.extractGas ?? 'oxygen') !== 'oxygen') {
     return `${from.id}（${label}，抽${from.extractGas === 'ammonia' ? '氨' : '甲烷'}）不用接管路：产出进母舰货舱。`;
@@ -1922,6 +1975,42 @@ export function migratePipes(system: StarSystem, state: GameState): { state: Gam
     return { ...s, pipesOut: chosen };
   });
   return { state: wired > 0 ? { ...state, structures } : state, wired };
+}
+
+/**
+ * 旧档迁移：4.8.0 之前水、饮用水和氧气可以倒在堆场上。现在堆场是露天料堆，不收这三样。
+ * 加载时把堆场里剩的搬进同站点的仓库（按容量），搬不进去的就清掉——渗掉/散掉，没有别的容器可去。
+ */
+export function migrateYardFluids(state: GameState): { state: GameState; movedKg: number; droppedKg: number } {
+  const siteStores: Record<string, Record<string, number>> = { ...(state.siteStores ?? {}) };
+  const stores: Record<string, Record<string, number>> = { ...(state.stores ?? {}) };
+  let movedKg = 0;
+  let droppedKg = 0;
+  for (const [siteKey, raw] of Object.entries(siteStores)) {
+    const bag = { ...raw };
+    for (const resource of FLUID_RESOURCES) {
+      let left = bag[resource] ?? 0;
+      if (!(left > 1e-9)) continue;
+      delete bag[resource];
+      const warehouses = state.structures.filter((s) => s.kind === 'warehouse' && s.siteKey === siteKey);
+      for (const w of warehouses) {
+        if (!(left > 1e-9)) break;
+        const box = { ...(stores[w.id] ?? {}) };
+        const room = Math.max(0, storeCapacityKg(w, resource) - (box[resource] ?? 0));
+        const add = Math.min(left, room);
+        if (!(add > 1e-9)) continue;
+        box[resource] = round3((box[resource] ?? 0) + add);
+        stores[w.id] = box;
+        left -= add;
+        movedKg += add;
+      }
+      if (left > 1e-9) droppedKg += left;
+    }
+    if (Object.keys(bag).length === 0) delete siteStores[siteKey];
+    else siteStores[siteKey] = bag;
+  }
+  if (!(movedKg > 0) && !(droppedKg > 0)) return { state, movedKg, droppedKg };
+  return { state: { ...state, stores, siteStores }, movedKg, droppedKg };
 }
 
 /**
@@ -2351,6 +2440,31 @@ export const PUMP_UPKEEP_KJ_PER_HOUR = 200;
 export const PUMP_RADIUS_KM = 3;
 export const PUMP_WETNESS_BONUS = 0.2;
 export const PUMP_MAX_WETNESS = 0.9;
+
+/**
+ * 物质的三态里，「液体/气体」只能待在容器里：堆场是露天料堆，水会渗掉、氧气会跑光。
+ * 这四样只能进仓库、居所或着陆舱。
+ */
+export const FLUID_RESOURCES: readonly string[] = ['water', 'water_drink', 'oxygen'];
+
+/**
+ * 仓库的「湿区」额度：水和气各有一块独立容量，不占散货的 1,000 kg 大池子。
+ * 早期版本仓库只是个 1,000 kg 的通用袋，水氧写进去没有上限，也没有说明。
+ */
+export const WAREHOUSE_FLUID_CAP: Readonly<Record<string, number>> = {
+  water: 300,
+  water_drink: 300,
+  oxygen: 60,
+  o2_bottle: 12,
+};
+
+/** 动力泵：跨站点搬液体/气体（一进一出，两根管子，管长与设备管路同为 5 km）。 */
+export const TRANSFER_PUMP_KG_PER_HOUR = 200;
+export const TRANSFER_PUMP_UPKEEP_KJ_PER_HOUR = 60;
+export const TRANSFER_PUMP_TUNGSTEN = 2;
+/** 动力泵能搬的东西：水、饮用水、氧气（氨液这种工业液体走母舰货舱）。 */
+export const PUMPABLE_RESOURCES: readonly string[] = ['water', 'water_drink', 'oxygen'];
+
 
 // 温室的气候能力：环境温度在 −50…50℃ 时能把室内压到 0–28℃；
 // 超出去就得靠制冷/制热核心，各再多撑 33℃（即 −83…83℃），代价是持续耗能。
@@ -4375,7 +4489,10 @@ export const KILN_STORE_RESOURCES: readonly string[] = ['biomass', 'charcoal', '
 /** 各种建筑的容量（仓库 1000 kg、冷库 200 kg、惰性气体室 120 kg、火箭 250 kg；其余不是容器）。 */
 export function storeCapacityKg(structure: StructureRecord, resource?: string): number {
   if (structure.kind === 'feed_trough') return TROUGH_CAPACITY_KG;
-  if (structure.kind === 'warehouse') return WAREHOUSE_CAPACITY_KG;
+  if (structure.kind === 'warehouse') {
+    if (resource && WAREHOUSE_FLUID_CAP[resource] !== undefined) return WAREHOUSE_FLUID_CAP[resource]!;
+    return WAREHOUSE_CAPACITY_KG;
+  }
   if (structure.kind === 'cold_store') return COLD_STORE_CAPACITY_KG;
   if (structure.kind === 'inert_room') return INERT_ROOM_CAPACITY_KG;
   if (structure.kind === 'rocket') return ROCKET_CAPACITY_KG;
@@ -4941,6 +5058,11 @@ export function depositTo(
     if (!state.sites.some((s) => s.key === siteKey)) throw new Error(`没有这个站点：${siteKey}`);
     const here = state.location ? siteKeyOf(state.location.planetIndex, state.location.latDeg, state.location.lonDeg) : null;
     if (here !== siteKey) throw new Error('站点堆场要走到站点上才能倒。');
+    if (FLUID_RESOURCES.includes(resource)) {
+      throw new Error(
+        `水、饮用水和氧气不能倒在堆场上：堆场是露天的，${resource === 'oxygen' ? '氧气会跑光' : '水会渗掉'}。存进这个站点的仓库、居所或着陆舱。`,
+      );
+    }
     const have = state.inventory[resource] ?? 0;
     if (kg <= 0 || kg > have + 1e-9) throw new Error(`背包里没有那么多${resource}。`);
     const store = state.siteStores[siteKey] ?? {};
@@ -5504,6 +5626,13 @@ export const BUILD_SPECS: Record<
     upkeepKjPerHour: PUMP_UPKEEP_KJ_PER_HOUR,
     tungsten: 1,
   },
+  transfer_pump: {
+    label: '动力泵',
+    costKj: 120_000,
+    buildHours: 0.5,
+    upkeepKjPerHour: TRANSFER_PUMP_UPKEEP_KJ_PER_HOUR,
+    tungsten: TRANSFER_PUMP_TUNGSTEN,
+  },
   warehouse: {
     label: '仓库',
     costKj: WAREHOUSE_COST_KJ,
@@ -6062,8 +6191,50 @@ export function advanceLife(system: StarSystem, state: GameState, nowMs: number)
   let siteStores = { ...(state.siteStores ?? {}) };
   const powered = state.energyKj > 0;
 
-  // 光合放氧：活着的藻群按生物量增长放氧，落在它所在的站点堆场。
+  // 管路相关的内仓（净化器缓冲、居所/仓库/着陆舱里的存货）都走 state.stores。
+  let storesChanged = false;
+  let warehouseStores = { ...(state.stores ?? {}) };
+
+  /** 同站点上的仓库（自动取货的第二顺位）。 */
+  const warehousesAt = (siteKey: string): string[] =>
+    state.structures.filter((s) => s.kind === 'warehouse' && s.siteKey === siteKey).map((s) => s.id);
+
+  /** 同站点仓库里某样东西还剩多少。 */
+  const haveInWarehouses = (siteKey: string, resource: string): number =>
+    warehousesAt(siteKey).reduce((sum, id) => sum + (warehouseStores[id]?.[resource] ?? 0), 0);
+
+  /** 从同站点仓库里取货（按 id 顺序，取满或取完为止）。 */
+  const takeFromWarehouses = (siteKey: string, resource: string, want: number): number => {
+    let left = want;
+    for (const id of warehousesAt(siteKey)) {
+      if (!(left > 1e-9)) break;
+      const box = { ...(warehouseStores[id] ?? {}) };
+      const avail = box[resource] ?? 0;
+      const got = Math.min(avail, left);
+      if (!(got > 1e-9)) continue;
+      box[resource] = round3(avail - got);
+      if (box[resource]! <= 1e-9) delete box[resource];
+      warehouseStores = { ...warehouseStores, [id]: box };
+      storesChanged = true;
+      left -= got;
+    }
+    return want - left;
+  };
+
+  // 光合放氧：氧气是气体，只能进容器——同站点的居所优先，其次仓库，最后母星上的着陆舱。
+  // 三样都没有，这口气就散进大气了。
   if (powered) {
+    const oxygenTargetFor = (siteKey: string): string | null => {
+      const here = state.structures.filter((s) => s.siteKey === siteKey);
+      const habitat = here.find((s) => s.kind === 'habitat');
+      if (habitat) return habitat.id;
+      const warehouse = here.find((s) => s.kind === 'warehouse');
+      if (warehouse) return warehouse.id;
+      const site = state.sites.find((s) => s.key === siteKey);
+      if (site && site.planetIndex === state.homePlanetIndex) return PIPE_POD_TARGET;
+      return null;
+    };
+    const bySite = new Map<string, number>();
     for (const [siteKey, list] of Object.entries(state.plants)) {
       for (const plant of list) {
         if (plant.health <= 0) continue;
@@ -6072,8 +6243,24 @@ export function advanceLife(system: StarSystem, state: GameState, nowMs: number)
         if (spec.medium !== 'water') continue;
         const growth = plant.kind === 'colony' ? Math.min(plant.biomassKg, spec.yieldKg) : plant.biomassKg;
         const o2 = (growth * OXYGEN_PER_KG_GROWTH * delta) / Math.max(1, spec.cycleHomeHours);
-        siteStores = addToSiteStore(siteStores, siteKey, 'oxygen', o2);
+        bySite.set(siteKey, (bySite.get(siteKey) ?? 0) + o2);
       }
+    }
+    for (const [siteKey, o2] of bySite) {
+      const targetId = oxygenTargetFor(siteKey);
+      if (!targetId) continue;
+      const target = targetId === PIPE_POD_TARGET ? undefined : state.structures.find((s) => s.id === targetId);
+      const cap = targetId === PIPE_POD_TARGET
+        ? (POD_CAPACITY.oxygen ?? 0)
+        : target ? storeCapacityKg(target, 'oxygen') : 0;
+      if (!(cap > 0)) continue;
+      const box = { ...(warehouseStores[targetId] ?? {}) };
+      const room = Math.max(0, cap - (box.oxygen ?? 0));
+      const add = Math.min(o2, room);
+      if (!(add > 1e-9)) continue;
+      box.oxygen = round3((box.oxygen ?? 0) + add);
+      warehouseStores = { ...warehouseStores, [targetId]: box };
+      storesChanged = true;
     }
   }
 
@@ -6090,10 +6277,6 @@ export function advanceLife(system: StarSystem, state: GameState, nowMs: number)
       siteStores = { ...siteStores, [s.siteKey]: result.store };
     }
   };
-
-  // 管路相关的内仓（净化器缓冲、居所/仓库/着陆舱里的存货）都走 state.stores。
-  let storesChanged = false;
-  let warehouseStores = { ...(state.stores ?? {}) };
 
   // 水泵：抽淡水，只能打进净化器（靠海抽上来的要脱盐，产量打对折）。
   // 没接净化器就不出水——管子是水泵的出口，不是装饰。
@@ -6130,24 +6313,26 @@ export function advanceLife(system: StarSystem, state: GameState, nowMs: number)
       const yardKey = onCarrier ? kiln.siteKey.slice(CARRIER_KEY_PREFIX.length) : kiln.siteKey;
       const yard = { ...((onCarrier ? warehouseStores[yardKey] : siteStores[yardKey]) ?? {}) };
       const have = (store: Record<string, number>, id: string): number => store[id] ?? 0;
+      const warehouseAvail = onCarrier ? 0 : haveInWarehouses(kiln.siteKey, 'biomass');
       const charRoom = Math.max(0, storeCapacityKg(kiln, 'charcoal') - have(own, 'charcoal'));
       const ashRoom = Math.max(0, storeCapacityKg(kiln, 'ash') - have(own, 'ash'));
       const feed = Math.min(
         KILN_BIOMASS_PER_HOUR * delta,
-        have(own, 'biomass') + have(yard, 'biomass'),
+        have(own, 'biomass') + warehouseAvail + have(yard, 'biomass'),
         charRoom / KILN_CHARCOAL_PER_BIOMASS,
         ashRoom / KILN_ASH_PER_BIOMASS,
       );
       if (!(feed > 1e-9)) continue;
-      // 先吃自己的仓，不够再吃堆场（旧档的料都在堆场上）。
+      // 先吃自己的仓，再吃同站点仓库，最后吃堆场（旧档的料都在堆场上）。
       const fromOwn = Math.min(feed, have(own, 'biomass'));
       if (fromOwn > 0) {
         own.biomass = round3(have(own, 'biomass') - fromOwn);
         if (own.biomass! <= 1e-9) delete own.biomass;
       }
-      const fromYard = feed - fromOwn;
-      if (fromYard > 1e-9) {
-        yard.biomass = round3(Math.max(0, have(yard, 'biomass') - fromYard));
+      let rest = feed - fromOwn;
+      if (rest > 1e-9) rest -= takeFromWarehouses(kiln.siteKey, 'biomass', rest);
+      if (rest > 1e-9) {
+        yard.biomass = round3(Math.max(0, have(yard, 'biomass') - rest));
         if (yard.biomass <= 1e-9) delete yard.biomass;
       }
       own.charcoal = round3(have(own, 'charcoal') + feed * KILN_CHARCOAL_PER_BIOMASS);
@@ -6178,10 +6363,10 @@ export function advanceLife(system: StarSystem, state: GameState, nowMs: number)
       if (!(room > 1e-9)) continue;
       const own = { ...(warehouseStores[pur.id] ?? {}) };
       const yard = { ...(siteStores[pur.siteKey] ?? {}) };
-      const rawHave = (own.water ?? 0) + (yard.water ?? 0);
-      // 活性炭可能在堆场、净化器自己的仓，或同站点炭化炉的料仓里（炭化炉也是容器，成品放它自己仓里）。
+      const rawHave = (own.water ?? 0) + haveInWarehouses(pur.siteKey, 'water') + (yard.water ?? 0);
+      // 活性炭可能在堆场、同站点仓库、净化器自己的仓，或同站点炭化炉的料仓里。
       const kilnsHere = state.structures.filter((s) => s.kind === 'kiln' && s.siteKey === pur.siteKey);
-      const charHave = (own.charcoal ?? 0) + (yard.charcoal ?? 0)
+      const charHave = (own.charcoal ?? 0) + haveInWarehouses(pur.siteKey, 'charcoal') + (yard.charcoal ?? 0)
         + kilnsHere.reduce((sum, s) => sum + (warehouseStores[s.id]?.charcoal ?? 0), 0);
       const batches = Math.min(
         delta,
@@ -6190,22 +6375,24 @@ export function advanceLife(system: StarSystem, state: GameState, nowMs: number)
         room / PURIFIER_DRINK_PER_HOUR,
       );
       if (!(batches > 1e-9)) continue;
-      // 先从自己的缓冲取原水，不够再取同站堆场（迁移前的旧档水都在堆场）。
+      // 先从自己的缓冲取原水，再取同站仓库，最后取同站堆场（迁移前的旧档水都在堆场）。
       let raw = batches * PURIFIER_RAW_WATER_PER_HOUR;
       const fromOwn = Math.min(raw, own.water ?? 0);
       own.water = round3((own.water ?? 0) - fromOwn);
       if (own.water <= 0) delete own.water;
       raw -= fromOwn;
+      if (raw > 1e-9) raw -= takeFromWarehouses(pur.siteKey, 'water', raw);
       if (raw > 1e-9) {
         yard.water = round3((yard.water ?? 0) - raw);
         if (yard.water <= 0) delete yard.water;
       }
-      // 活性炭同样先堆场、后自己的仓、最后同站点的炭化炉。
+      // 活性炭同样先堆场、再同站仓库、再自己的仓，最后同站点的炭化炉。
       let char = batches * PURIFIER_CHARCOAL_PER_HOUR;
       const fromYard = Math.min(char, yard.charcoal ?? 0);
       yard.charcoal = round3((yard.charcoal ?? 0) - fromYard);
       if (yard.charcoal <= 0) delete yard.charcoal;
       char -= fromYard;
+      if (char > 1e-9) char -= takeFromWarehouses(pur.siteKey, 'charcoal', char);
       if (char > 1e-9) {
         const fromOwnChar = Math.min(char, own.charcoal ?? 0);
         own.charcoal = round3((own.charcoal ?? 0) - fromOwnChar);
@@ -6243,7 +6430,7 @@ export function advanceLife(system: StarSystem, state: GameState, nowMs: number)
       const yardKey = onCarrier ? s.siteKey.slice(CARRIER_KEY_PREFIX.length) : s.siteKey;
       const yard = { ...((onCarrier ? warehouseStores[yardKey] : siteStores[yardKey]) ?? {}) };
       const have = (store: Record<string, number>, id: string): number => store[id] ?? 0;
-      /** 先从封装器自己的仓里拿，不够再拿同站堆场（旧档的料都倒在堆场上）。 */
+      /** 先从封装器自己的仓里拿，再拿同站仓库，最后拿同站堆场（旧档的料都倒在堆场上）。 */
       const take = (id: string, want: number): number => {
         if (!(want > 1e-9)) return 0;
         let got = Math.min(want, have(own, id));
@@ -6251,7 +6438,12 @@ export function advanceLife(system: StarSystem, state: GameState, nowMs: number)
           own[id] = round3(have(own, id) - got);
           if (own[id]! <= 1e-9) delete own[id];
         }
-        const rest = want - got;
+        let rest = want - got;
+        if (rest > 1e-9) {
+          const fromWarehouse = takeFromWarehouses(s.siteKey, id, rest);
+          got += fromWarehouse;
+          rest -= fromWarehouse;
+        }
         if (rest > 1e-9) {
           const fromYard = Math.min(rest, have(yard, id));
           if (fromYard > 0) {
@@ -6265,7 +6457,7 @@ export function advanceLife(system: StarSystem, state: GameState, nowMs: number)
       let produced = false;
       // 1) 氧气 + 钢瓶 → 氧气瓶：一个瓶装 5 kg 氧，每母星时至多装一瓶。
       // 这里不能按「0.5 kg/h」算整瓶——tick 是每小时一步，小数永远攒不满一瓶（老代码的真 bug）。
-      const o2 = have(own, 'oxygen') + have(yard, 'oxygen');
+      const o2 = have(own, 'oxygen') + haveInWarehouses(s.siteKey, 'oxygen') + have(yard, 'oxygen');
       const bottlesPerHour = Math.max(SEALER_BOTTLES_PER_HOUR, Math.floor(delta) * SEALER_BOTTLES_PER_HOUR);
       const bottles = Math.max(
         0,
@@ -6279,7 +6471,7 @@ export function advanceLife(system: StarSystem, state: GameState, nowMs: number)
         produced = true;
       }
       // 2) 液氨 + 钢瓶 → 罐装液氨：一个钢瓶一罐，每小时最多 2 罐。
-      const liquid = have(own, 'ammonia_liquid') + have(yard, 'ammonia_liquid');
+      const liquid = have(own, 'ammonia_liquid') + haveInWarehouses(s.siteKey, 'ammonia_liquid') + have(yard, 'ammonia_liquid');
       const cans = Math.max(0, Math.min(Math.floor(liquid), Math.floor(cylinders), Math.floor(SEALER_CANS_PER_HOUR * delta)));
       if (cans > 0) {
         take('ammonia_liquid', cans);
@@ -6289,7 +6481,7 @@ export function advanceLife(system: StarSystem, state: GameState, nowMs: number)
         produced = true;
       }
       // 3) 生物质 → 干粮：1 kg → 0.6 kg，每 kg 要 500 kJ，每小时最多 20 kg。
-      const fresh = have(own, 'biomass') + have(yard, 'biomass');
+      const fresh = have(own, 'biomass') + haveInWarehouses(s.siteKey, 'biomass') + have(yard, 'biomass');
       const byPower = Math.floor(sealerEnergy / DRY_KJ_PER_KG);
       const dryKg = round3(Math.max(0, Math.min(SEALER_DRY_KG_PER_HOUR * delta, fresh, byPower)));
       if (dryKg > 0) {
@@ -6326,6 +6518,33 @@ export function advanceLife(system: StarSystem, state: GameState, nowMs: number)
       if (!(add > 1e-9)) continue;
       box.oxygen = round3((box.oxygen ?? 0) + add);
       warehouseStores = { ...warehouseStores, [targetId]: box };
+      storesChanged = true;
+    }
+  }
+
+  // 动力泵：把液体/气体从进口那台容器搬到出口那台（跨站点就靠它，一进一出两根管子）。
+  if (powered) {
+    for (const tp of state.structures) {
+      if (tp.kind !== 'transfer_pump') continue;
+      const fromId = tp.pipesIn;
+      const toId = tp.pipesOut;
+      if (!fromId || !toId) continue;
+      const src = { ...(warehouseStores[fromId] ?? {}) };
+      const resource = PUMPABLE_RESOURCES.find((r) => (src[r] ?? 0) > 1e-9);
+      if (!resource) continue;
+      const toStruct = toId === PIPE_POD_TARGET ? undefined : state.structures.find((s) => s.id === toId);
+      const cap = toId === PIPE_POD_TARGET
+        ? (POD_CAPACITY[resource] ?? 0)
+        : toStruct ? storeCapacityKg(toStruct, resource) : 0;
+      if (!(cap > 0)) continue;
+      const tgt = { ...(warehouseStores[toId] ?? {}) };
+      const room = Math.max(0, cap - (tgt[resource] ?? 0));
+      const moved = Math.min(TRANSFER_PUMP_KG_PER_HOUR * delta, src[resource] ?? 0, room);
+      if (!(moved > 1e-9)) continue;
+      src[resource] = round3((src[resource] ?? 0) - moved);
+      if (src[resource]! <= 1e-9) delete src[resource];
+      tgt[resource] = round3((tgt[resource] ?? 0) + moved);
+      warehouseStores = { ...warehouseStores, [fromId]: src, [toId]: tgt };
       storesChanged = true;
     }
   }

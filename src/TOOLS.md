@@ -38,7 +38,7 @@
 
 | 工具 | 说明 |
 | --- | --- |
-| `genesis_install` | 唯一的建造入口。`id` 取：`greenhouse` `pump` `warehouse` `cold_store` `inert_room` `drone_cluster` `rocket` `biome_changer` `monitor` `counter` `sail` `rectifier` `miner` `kiln` `purifier` `sealer` `atmo_extractor` `mutator` `habitat` `arm` `terminal` `storage_terminal` `duty` `carrier` `wind` `fire` `converter` `planter`，以及配件 `cooler` `heater` `realism`（配件不进队列）。气态/冰巨星的子建筑把 `site` 写成 `carrier:<母舰id>`。温室只管**它所在的那个站点**（整站作物），同一站点多建不叠加。 |
+| `genesis_install` | 唯一的建造入口。`id` 取：`greenhouse` `pump` `warehouse` `cold_store` `inert_room` `drone_cluster` `rocket` `biome_changer` `monitor` `counter` `sail` `rectifier` `miner` `kiln` `purifier` `sealer` `atmo_extractor` `mutator` `habitat` `arm` `terminal` `storage_terminal` `duty` `carrier` `wind` `fire` `converter` `transfer_pump` `planter`，以及配件 `cooler` `heater` `realism`（配件不进队列）。气态/冰巨星的子建筑把 `site` 写成 `carrier:<母舰id>`。温室只管**它所在的那个站点**（整站作物），同一站点多建不叠加。 |
 | `genesis_upgrade` | 船上升级：`mobility_core` `telescope` `spark_plug` `battery` `subagent` `blueprints` `spectrometer`。不带 `id` 只列清单。 |
 | `genesis_recipes` | 升级与维修总表：等级、造价、材料（需要 vs 现有）、还差什么、下一级效果。 |
 | `genesis_store` | 容器与背包：`list`、`deposit`、`withdraw`、`demolish`、`bags`、`take`、`dry`（在封装器里压干粮：生物质 1→0.6 kg，500 kJ/kg）、`grid`/`grid_in`/`grid_out`（电网，`grid_in` 电进电池＝从电网取，`grid_out` 电出电池＝存进电网）。着陆舱用 `building: "pod"`；站点堆场用 `building: "site:<站点key>"`，要站在站点上（1,000 kg，堆场只列有东西的）。施肥走 `genesis_fertilize`。 |
@@ -74,7 +74,7 @@
 | `genesis_route` | 仓储终端编排表：给容器（按槽位或 id）设优先级，数字越大越先被取，0 最低；不写进去的不动。 |
 | `genesis_link` | 改机械臂线路：`inputs`（多个）/ `output`（一个）/ `items`（白名单，不传全搬）。臂展 5 km，每行星 20 座，成环只提醒不拦。 |
 | `genesis_duty` | 改值班终端绑定：`habitat` / `store` / `sites`（≤6）。没有值班终端，人只吃饭不干活。 |
-| `genesis_pipe` | 接/拆管路：泵只能接净化器；净化器只能接仓库、居所或着陆舱（`pod`）；抽氧提取器只能接居所或着陆舱。管长 5 km，不接就不产。不传参数列出全部管路。 |
+| `genesis_pipe` | 接/拆管路：泵只能接净化器；净化器只能接仓库、居所或着陆舱（`pod`）；抽氧提取器只能接居所或着陆舱。**动力泵**两个口：`input: true` 接进口（仓库/居所/着陆舱/产水设备），不传接出口。管长 5 km，不接就不产（动力泵要两头都接）。不传参数列出全部管路。 |
 
 ## 八、生命、协议与手册
 

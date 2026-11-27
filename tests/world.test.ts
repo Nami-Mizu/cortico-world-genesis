@@ -26,6 +26,9 @@ import {
   habitatStatus,
   withdrawFrom,
   migratePipes,
+  migrateYardFluids,
+  WAREHOUSE_FLUID_CAP,
+  TRANSFER_PUMP_KG_PER_HOUR,
   shipSupplyStatus,
   nowPlanetHours,
   POD_WARN_HOME_HOURS,
@@ -51,6 +54,7 @@ import {
 import { createSystem } from '../src/system.ts';
 import { oxygenLiters } from '../src/units.ts';
 import { infoText } from '../src/info.ts';
+import { protocolStatus } from '../src/protocol.ts';
 import { advancePlant, growthFactor, harvestPlant, newPlant, NUTRIENT_GROWTH_FLOOR, resourceLabel, waterFactorOf, type PlantRecord } from '../src/flora.ts';
 import { PIPE_BUFFER_KG, SEALER_CAPACITY_KG, KILN_CAPACITY_KG } from '../src/life.ts';
 import { BATTERY_LEVELS, batteryCapacityKj, cloudRentRate } from '../src/trade.ts';
@@ -835,5 +839,107 @@ describe('Genesis World', () => {
     expect(fixed.state.lastSettledHomeHours).toBe(nowHome);
     // 正常锚点不动。
     expect(clampTimeAnchors(state, nowHome).clamped).toEqual([]);
+  });
+
+  it('协议不把着陆舱的应急存货算成成绩，干粮按新鲜当量算（4.8.0）', () => {
+    const system = createSystem({ seed: 24680, starMass: 1, planetCount: 4, maxMoons: 2 });
+    const base = startGame(system, { starName: '长庚', homeName: '栖原' }, 1_700_000_000_000);
+    const home = base.homePlanetIndex;
+    const siteKey = `p${home}@0.0,0.0`;
+    const task = (state: GameState, id: string) => protocolStatus(state).find((t) => t.id === id)!;
+    // 开局舱里就有 160 L 水，但那是应急存货，不算「另备的」。
+    expect(task(base, 'water').done).toBe(false);
+    const warehouse: StructureRecord = { id: 'wh-1', kind: 'warehouse', siteKey, planetIndex: home, builtHomeHours: 0 };
+    const stored: GameState = {
+      ...base,
+      structures: [warehouse],
+      stores: { ...base.stores, 'wh-1': { water_drink: 120 } },
+    };
+    expect(task(stored, 'water').done).toBe(true);
+    // 120 kg 干粮 ÷ 0.6 = 200 kg 新鲜当量。
+    const dried: GameState = {
+      ...base,
+      structures: [warehouse],
+      stores: { ...base.stores, 'wh-1': { dry_food: 120 } },
+    };
+    expect(task(dried, 'food').done).toBe(true);
+    expect(task(dried, 'food').progress).toBeCloseTo(1, 3);
+  });
+
+  it('仓库有湿区额度，堆场不收水氧，旧档里的液体搬进仓库（4.8.0）', () => {
+    const system = createSystem({ seed: 13579, starMass: 1, planetCount: 4, maxMoons: 2 });
+    const base = startGame(system, { starName: '长庚', homeName: '栖原' }, 1_700_000_000_000);
+    // 着陆点可能在水面上，找一块陆地建站。
+    let founded: GameState | null = null;
+    for (let lat = -60; lat <= 60 && !founded; lat += 10) {
+      for (let lon = -180; lon < 180 && !founded; lon += 10) {
+        try {
+          founded = foundSite(system, base, lat, lon, 1_700_000_000_000).state;
+        } catch {
+          /* 水面或太陡，换一格 */
+        }
+      }
+    }
+    if (!founded) throw new Error('这张地表找不到能建站的陆地');
+    const site = founded.sites[founded.sites.length - 1]!;
+    const siteKey = site.key;
+    const home = site.planetIndex;
+    const warehouse: StructureRecord = { id: 'wh-1', kind: 'warehouse', siteKey, planetIndex: home, builtHomeHours: 0 };
+    expect(storeCapacityKg(warehouse, 'water')).toBe(WAREHOUSE_FLUID_CAP.water);
+    expect(storeCapacityKg(warehouse, 'oxygen')).toBe(WAREHOUSE_FLUID_CAP.oxygen);
+    expect(storeCapacityKg(warehouse, 'biomass')).toBe(1_000);
+    const state: GameState = {
+      ...founded,
+      location: founded.location ? { ...founded.location, latDeg: site.latDeg, lonDeg: site.lonDeg } : null,
+      structures: [warehouse],
+      stores: {},
+      siteStores: { [siteKey]: { water: 12, oxygen: 4, biomass: 30 } },
+    };
+    expect(() => depositTo(state, `site:${siteKey}`, 'water', 1)).toThrow(/不能倒在堆场/);
+    const migrated = migrateYardFluids(state);
+    expect(migrated.state.siteStores[siteKey]?.water).toBeUndefined();
+    expect(migrated.state.siteStores[siteKey]?.oxygen).toBeUndefined();
+    expect(migrated.state.stores['wh-1']?.water).toBeCloseTo(12, 3);
+    expect(migrated.movedKg).toBeCloseTo(16, 3);
+    // 没有仓库就清掉，不进别的容器。
+    const nowhere = migrateYardFluids({ ...state, structures: [] });
+    expect(nowhere.state.siteStores[siteKey]?.water).toBeUndefined();
+    expect(nowhere.droppedKg).toBeCloseTo(16, 3);
+  });
+
+  it('动力泵：进口只能接容器或产水设备，出口能接净化器（4.8.0）', () => {
+    const system = createSystem({ seed: 97531, starMass: 1, planetCount: 4, maxMoons: 2 });
+    const base = startGame(system, { starName: '长庚', homeName: '栖原' }, 1_700_000_000_000);
+    const home = base.homePlanetIndex;
+    const siteKey = `p${home}@0.0,0.0`;
+    const pump: StructureRecord = { id: 'tp-1', kind: 'transfer_pump', siteKey, planetIndex: home, builtHomeHours: 0 };
+    const warehouse: StructureRecord = { id: 'wh-1', kind: 'warehouse', siteKey, planetIndex: home, builtHomeHours: 0 };
+    const terminal: StructureRecord = { id: 't-1', kind: 'terminal', siteKey, planetIndex: home, builtHomeHours: 0 };
+    const purifier: StructureRecord = { id: 'pur-1', kind: 'purifier', siteKey, planetIndex: home, builtHomeHours: 0 };
+    const state: GameState = { ...base, structures: [pump, warehouse, terminal, purifier] };
+    expect(() => assertPipeWiring(system, state, pump, 'wh-1', 'in')).not.toThrow();
+    expect(() => assertPipeWiring(system, state, pump, 't-1', 'in')).toThrow(/进口只能接仓库/);
+    expect(() => assertPipeWiring(system, state, pump, 'pur-1', 'out')).not.toThrow();
+    expect(() => assertPipeWiring(system, state, warehouse, 'pur-1', 'out')).toThrow();
+  });
+
+  it('动力泵把水从一座仓库搬到另一座（4.8.0）', () => {
+    const system = createSystem({ seed: 86420, starMass: 1, planetCount: 4, maxMoons: 2 });
+    const t0 = 1_700_000_000_000;
+    const base = startGame(system, { starName: '长庚', homeName: '栖原' }, t0);
+    const home = base.homePlanetIndex;
+    const siteKey = `p${home}@0.0,0.0`;
+    const pump: StructureRecord = { id: 'tp-1', kind: 'transfer_pump', siteKey, planetIndex: home, pipesIn: 'wh-1', pipesOut: 'wh-2', builtHomeHours: 0 };
+    const from: StructureRecord = { id: 'wh-1', kind: 'warehouse', siteKey, planetIndex: home, builtHomeHours: 0 };
+    const to: StructureRecord = { id: 'wh-2', kind: 'warehouse', siteKey, planetIndex: home, builtHomeHours: 0 };
+    const state: GameState = {
+      ...base,
+      energyKj: 100_000,
+      structures: [pump, from, to],
+      stores: { 'wh-1': { water: 100 }, 'wh-2': {} },
+      lastLifeHomeHours: nowPlanetHours(base, t0),
+    };
+    const res = advanceLife(system, state, t0 + 2 * base.msPerPlanetHour);
+    expect(res.state.stores['wh-2']?.water).toBeCloseTo(Math.min(100, TRANSFER_PUMP_KG_PER_HOUR * 2), 3);
   });
 });
