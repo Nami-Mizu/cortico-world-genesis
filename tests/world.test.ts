@@ -57,7 +57,7 @@ import { infoText } from '../src/info.ts';
 import { protocolStatus } from '../src/protocol.ts';
 import { advancePlant, growthFactor, harvestPlant, newPlant, NUTRIENT_GROWTH_FLOOR, resourceLabel, waterFactorOf, type PlantRecord } from '../src/flora.ts';
 import { PIPE_BUFFER_KG, SEALER_CAPACITY_KG, KILN_CAPACITY_KG } from '../src/life.ts';
-import { BATTERY_LEVELS, batteryCapacityKj, cloudRentRate } from '../src/trade.ts';
+import { BATTERY_LEVELS, batteryCapacityKj, cloudRentRate, hoursUntilShopOpen } from '../src/trade.ts';
 import type { GenesisPanelState } from '../src/panel-types.ts';
 import { FakeHost } from './helpers/fake-host.ts';
 
@@ -941,5 +941,26 @@ describe('Genesis World', () => {
     };
     const res = advanceLife(system, state, t0 + 2 * base.msPerPlanetHour);
     expect(res.state.stores['wh-2']?.water).toBeCloseTo(Math.min(100, TRANSFER_PUMP_KG_PER_HOUR * 2), 3);
+  });
+
+  it('商店开张倒计时不会变成负数，跨几天也对得上（4.8.1）', () => {
+    // 望远镜 lv1 的窗口从 12:00 开始。
+    expect(hoursUntilShopOpen(3.4, 1)).toBeCloseTo(8.6, 1);
+    expect(hoursUntilShopOpen(3.4 + 24, 1)).toBeCloseTo(8.6, 1);
+    expect(hoursUntilShopOpen(3.4 + 24 * 286, 1)).toBeCloseTo(8.6, 1);
+    expect(hoursUntilShopOpen(13, 1)).toBeCloseTo(23, 1);
+    expect(hoursUntilShopOpen(12, 1)).toBe(0);
+    // 没有望远镜就没有商店，倒计时没有意义，按 0 处理。
+    expect(hoursUntilShopOpen(3.4, 0)).toBe(0);
+  });
+
+  it('净化器不收活性炭时会说清该放哪（4.8.1）', () => {
+    const system = createSystem({ seed: 24680, starMass: 1, planetCount: 4, maxMoons: 2 });
+    const base = startGame(system, { starName: '长庚', homeName: '栖原' }, 1_700_000_000_000);
+    const home = base.homePlanetIndex;
+    const siteKey = `p${home}@0.0,0.0`;
+    const purifier: StructureRecord = { id: 'pur-1', kind: 'purifier', siteKey, planetIndex: home, builtHomeHours: 0 };
+    const state: GameState = { ...base, structures: [purifier], inventory: { charcoal: 5 } };
+    expect(() => depositTo(state, 'pur-1', 'charcoal', 1)).toThrow(/净化器不存料/);
   });
 });

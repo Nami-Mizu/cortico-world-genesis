@@ -340,8 +340,15 @@ export function shopOpen(homeHours: number, level: number): boolean {
   return hour >= spec.openFrom && hour < spec.openTo;
 }
 
-export function shopWindowText(homeHours: number, level: number): string {
+/** 距离下次开张还有多少母星时（0 表示正在营业）。hours 可以很大，取模必须两边都取。 */
+export function hoursUntilShopOpen(homeHours: number, level: number): number {
   const spec = telescopeLevel(level);
+  if (!spec) return 0;
+  const hour = ((homeHours % 24) + 24) % 24;
+  return Math.round(((((spec.openFrom - hour) % 24) + 24) % 24) * 10) / 10;
+}
+
+export function shopWindowText(homeHours: number, level: number): string {  const spec = telescopeLevel(level);
   if (!spec) {
     return '母星上还没有商店——【射电望远镜阵列】还没修好，星际商人听不到你的信号。';
   }

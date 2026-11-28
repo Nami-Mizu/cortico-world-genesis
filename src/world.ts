@@ -159,7 +159,7 @@ import {
   type StructureRecord,
   type WaitUntil,
 } from './game.ts';
-import { sparkPlugOutputKj, telescopeLevel } from './trade.ts';
+import { hoursUntilShopOpen, sparkPlugOutputKj, telescopeLevel } from './trade.ts';
 import { orderText } from './orders.ts';
 import { CHAPTER_TITLES, protocolStatus, protocolText } from './protocol.ts';
 import { NUTRIENT_NEEDS, SPECIES, SPECIES_IDS, RESOURCE_LABELS, bagWeightKg, resourceLabel, speciesTempLabel, type SpeciesId } from './flora.ts';
@@ -1994,7 +1994,7 @@ export class GenesisWorld implements World {
     return {
       open,
       window: shopWindowText(hours, level),
-      nextOpenHours: open ? 0 : Math.round(((12 - hours + 24) % 24) * 10) / 10,
+      nextOpenHours: open ? 0 : hoursUntilShopOpen(hours, level),
       level,
       credits: game.credits,
       energyKj: game.energyKj,

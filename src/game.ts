@@ -5112,6 +5112,17 @@ export function depositTo(
     if (structure.kind === 'kiln') {
       throw new Error('炭化炉只收生物质，和它自己产的活性炭、草木灰。');
     }
+    if (structure.kind === 'purifier') {
+      throw new Error(
+        '净化器不存料：活性炭请存进同站点的仓库或堆场，净化器会自己去取；饮用水它自己会送进居所、仓库或着陆舱。',
+      );
+    }
+    if (structure.kind === 'pump' || structure.kind === 'transfer_pump') {
+      throw new Error('泵不存料：把原料放在它上游的设备里，或者存进同站点的仓库/堆场，泵只负责搬。');
+    }
+    if (structure.kind === 'atmo_extractor') {
+      throw new Error('大气提取器不存料：给它接好出口管，产出的氧气直接进居所或着陆舱；氨和甲烷进母舰货舱。');
+    }
     throw new Error('这个建筑装不了这种东西。');
   }
   if (!useRemoteAccess(state, structure)) requireOnSite(state, structure);
