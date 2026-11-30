@@ -24,7 +24,8 @@ export function creditTier(credits: number): { tier: number; label: string; next
 }
 
 export interface SellGood {
-  id: ResourceId | 'survey';
+  /** 资源 id（作物资源、化工品、测绘数据都用同一张清单）。 */
+  id: string;
   name: string;
   /** 基准价（信用点）。 */
   basePrice: number;
@@ -45,6 +46,9 @@ export const SELL_GOODS: SellGood[] = [
   // 尾矿：商人收，但只按原价走（净价 0，不赚不亏），而且每天收不了多少——市场处理不了成吨的废渣。
   { id: 'slag', name: '尾矿', basePrice: 0, dailyLimit: 50, unit: 'kg' },
   { id: 'survey', name: '测绘数据', basePrice: 50, dailyLimit: 1, unit: '份' },
+  // 科技线的高级材料与副产物：HDPE 是升级件，杂质只是「别堆着」。
+  { id: 'hdpe', name: '高密度聚乙烯', basePrice: 800, dailyLimit: 5, unit: 'kg' },
+  { id: 'chemical_waste', name: '化学杂质', basePrice: 10, dailyLimit: 20, unit: 'kg' },
 ];
 
 export type BuyId = 'random_seed' | 'premium_seed' | 'giant_plant' | 'fertilizer';

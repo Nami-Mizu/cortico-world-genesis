@@ -1,11 +1,14 @@
 import {
+  COLONY_HARVEST_FRACTION,
   COLONY_INOCULUM_KG,
+  COLONY_RIPE_FRACTION,
   growthFactor,
   NUTRIENT_GROWTH_FLOOR,
   NUTRIENT_IDS,
   NUTRIENT_LABELS,
   NUTRIENT_NEEDS,
   RESOURCE_LABELS,
+  STAGE_LABELS,
   SUBCOMFORT_HEALTH_FLOOR,
   scarcestNutrient,
   SPECIES,
@@ -69,8 +72,13 @@ function hoursLeft(plant: PlantRecord, climate: ClimateSample): number | null {
   if (spec.model === 'colony') {
     const cap = spec.yieldKg * plant.genes.yield;
     if (cap <= 0) return null;
-    const rate = (cap * Math.LN2) / Math.max(1e-6, spec.cycleHomeHours);
-    return Math.max(0, Math.round(((cap - plant.biomassKg) / (rate * factor)) * 10) / 10);
+    const x0 = Math.min(1 - 1e-6, Math.max(1e-6, plant.biomassKg / cap));
+    if (x0 >= COLONY_RIPE_FRACTION) return 0;
+    // 逻辑斯蒂曲线只会接近上限、永远到不了 100%：所以「还要多久」要算到「九成能收」，而不是算到上限。
+    const r = (Math.LN2 / Math.max(1e-6, spec.cycleHomeHours)) * factor;
+    const target = COLONY_RIPE_FRACTION;
+    const hours = (Math.log(target / (1 - target)) - Math.log(x0 / (1 - x0))) / r;
+    return Math.max(0, Math.round(hours * 10) / 10);
   }
   const perHour = (plant.genes.growthRate / Math.max(1e-6, spec.cycleHomeHours)) * factor;
   return Math.max(0, Math.round(((0.9 - plant.progress) / perHour) * 10) / 10);
@@ -87,7 +95,7 @@ export function inspectPlantText(plant: PlantRecord, climate: ClimateSample, sit
   const lines: string[] = [];
   lines.push(`${spec.name}（${plant.id}）· ${siteLabel}`);
   lines.push(
-    `  阶段：${plant.stage} · 进度 ${pct(plant.progress)} · 健康 ${healthPct(plant.health)}${plant.stress ? ' · 应激' : ''}${plant.starved ? ' · 缺肥（长得慢）' : ''}${plant.bred ? ' · 已留过种' : ''}`,
+    `  阶段：${STAGE_LABELS[plant.stage]} · 进度 ${pct(plant.progress)} · 健康 ${healthPct(plant.health)}${plant.stress ? ' · 应激' : ''}${plant.starved ? ' · 缺肥（长得慢）' : ''}${plant.bred ? ' · 已留过种' : ''}`,
   );
   lines.push(
     `  基因：最适 ${plant.genes.tempOptC}℃ · 需水 ${plant.genes.waterNeed} · 长速 ×${plant.genes.growthRate} · 产量 ×${plant.genes.yield} · 耐人工气候 ${plant.genes.climateTolerance ?? 0}`,
@@ -135,10 +143,13 @@ export function inspectPlantText(plant: PlantRecord, climate: ClimateSample, sit
     const byproduct = spec.resource === 'biomass' ? '' : ` + ${round2(yieldKg)} kg 生物质`;
     lines.push(`  预计收成：${round2(yieldKg)} kg ${label}${byproduct}（按当前肥力与养分）`);
   } else {
-    const taken = round2(Math.max(0, plant.biomassKg - COLONY_INOCULUM_KG) * 0.6);
+    const taken = round2(Math.max(0, plant.biomassKg - COLONY_INOCULUM_KG) * COLONY_HARVEST_FRACTION);
     const label = RESOURCE_LABELS[spec.resource] ?? spec.resource;
     const byproduct = spec.resource === 'biomass' ? '' : ` + ${taken} kg 生物质`;
-    lines.push(`  这一茬能收：${taken} kg ${label}${byproduct}（收走现有存量的 60%，留 ${COLONY_INOCULUM_KG} kg 接种）`);
+    lines.push(`  这一茬能收：${taken} kg ${label}${byproduct}（收走现有存量的 50%，留 ${COLONY_INOCULUM_KG} kg 接种）`);
+    if (plant.progress >= COLONY_RIPE_FRACTION) {
+      lines.push('  藻群长到九成就算成熟，收完还会接着长；它不会长到 100%——曲线只会无限接近上限。');
+    }
   }
   return lines.join('\n');
 }

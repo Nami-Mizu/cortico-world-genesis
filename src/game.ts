@@ -20,6 +20,7 @@ import {
   SAIL_COST_KJ,
   SAIL_KJ_PER_HOME_HOUR,
   SAIL_MAX_PER_PLANET,
+  SAIL_UPKEEP_KJ_PER_HOUR,
   type Sail,
 } from './power.ts';
 import { hashSeed } from './rng.ts';
@@ -91,6 +92,7 @@ import {
 } from './life.ts';
 import { GENE_LABELS, orderText, ordersForDay, type Order } from './orders.ts';
 import { protocolComplete, protocolDone, protocolStatus, PROTOCOL_TASKS } from './protocol.ts';
+import { isWetResource, resourceClass, WET_RESOURCES } from './resources.ts';
 import { oxygenLiters, POD_LIMIT_LABELS } from './units.ts';
 import { bodyHoursFromHome, daylightHomeHoursAt, moonSunBody, planetSunBody, sunPosition, type SunBody, type SunPosition } from './sun.ts';
 import {
@@ -123,11 +125,13 @@ import {
   NUTRIENT_DRAW_PER_HOUR,
   NUTRIENT_IDS,
   NUTRIENT_NEEDS,
-  N_FIXATION_PER_COLONY_HOUR,
+  algaeFertilizerScale,
+  nFixationRate,
   selfedGenes,
   randomGenes,
   premiumGenes,
   RESOURCE_LABELS,
+  resourceLabel,
   SPECIES,
   SPECIES_IDS,
   nutrientFactor,
@@ -331,6 +335,9 @@ export interface GameState {
   counters: string[];
   /** 上次结算太阳能帆的时刻（母星时）。 */
   lastSettledHomeHours: number;
+  /** 上次结算采矿机的时刻（母星时）。4.13.2 之前采矿借用了 lastSettledHomeHours，
+   * 而 settlePower 先跑、已经把那个锚点推到 now，结果采矿永远算出 0 小时。 */
+  lastMinerHomeHours?: number;
   /** 上次结算作物生长的时刻（母星时）。 */
   lastFloraHomeHours: number;
   /** 群系改变器改过的格子：`i:j` → 进度。 */
@@ -342,6 +349,8 @@ export interface GameState {
   /** 上次结算「疤往下游扩散」的时刻（母星时）。 */
   lastScarHomeHours: number;
   lastIndustryHomeHours?: number;
+  /** 化学反应室的结算时刻（4.13.0）。 */
+  lastChemicalHomeHours?: number;
   lastIceHomeHours?: number;
   /** 野生个体（3.0.0）。 */
   animals?: Animal[];
@@ -496,6 +505,7 @@ export interface StructureRecord {
   | 'enrichment'
   | 'cloud_cluster'
   | 'transfer_pump'
+  | 'chemical_room'
     | 'duty'
   | 'fence'
   | 'scarecrow'
@@ -807,12 +817,14 @@ export function startGame(system: StarSystem, opts: StartOptions, nowMs: number)
     monitors: [],
     counters: [],
     lastSettledHomeHours: 0,
+    lastMinerHomeHours: 0,
     lastFloraHomeHours: 0,
     terra: {},
     lastTerraHomeHours: 0,
     scar: {},
     lastScarHomeHours: 0,
     lastIndustryHomeHours: 0,
+    lastChemicalHomeHours: 0,
     lastIceHomeHours: 0,
     animals: seedAnimals(system, { animals: [] }, homePlanetIndex, opts.seed),
     lastAnimalHomeHours: 0,
@@ -979,7 +991,8 @@ export function tick(system: StarSystem, state: GameState, nowMs: number): { sta
   const traded = advanceTerminals(system, scarred, nowMs);
   const terrafied = advanceTerra(system, traded, nowMs);
   const industrious = advanceIndustry(system, terrafied.state, nowMs);
-  const chartered = advanceCharter(system, industrious.state, nowMs);
+  const reacted = advanceChemicalRooms(system, industrious.state, nowMs);
+  const chartered = advanceCharter(system, reacted.state, nowMs);
   const wondered = advanceWonder(chartered.state, nowMs);
   const frozen = advanceIce(system, wondered.state, nowMs);
   const grown = advanceFlora(system, frozen.state, nowMs);
@@ -1292,43 +1305,45 @@ export function settlePower(system: StarSystem, state: GameState, nowMs: number)
       batteryGain += produced;
     }
   }
-  // 建筑维护费：有电网的星先扣电网，不够再扣电池——所以有帆的殖民地能自己活着。
+  // 维护费：有电网的星先扣电网，不够再扣电池——所以有帆的殖民地能自己活着。
   const shortfall: Record<string, number> = {};
+  const drainGrid = (planetIndex: number, cost: number): void => {
+    const key = gridKeyFor(planetIndex);
+    const drained = (grids[key] ?? 0) - cost * hours;
+    if (drained >= 0) grids[key] = drained;
+    else {
+      grids[key] = 0;
+      // 缺口按「每小时」记账：后面统一乘 hours，这里不能再存整段时间的 kJ，
+      // 否则会被乘两次（电网见底的那一小时会按 hours² 扣电池，越等越负）。
+      shortfall[key] = (shortfall[key] ?? 0) + -drained / hours;
+    }
+  };
   let batteryUpkeep = 0;
+  // 帆自己的维护费（帆不是建筑，按座收）。
+  const sailsByPlanet = new Map<number, number>();
+  for (const sail of state.sails) {
+    const planetIndex = planetIndexOfKey(sail.bodyKey);
+    if (planetIndex === null) continue;
+    sailsByPlanet.set(planetIndex, (sailsByPlanet.get(planetIndex) ?? 0) + 1);
+  }
+  for (const [planetIndex, count] of sailsByPlanet) {
+    const cost = count * SAIL_UPKEEP_KJ_PER_HOUR;
+    if (planetHasGrid(state, planetIndex)) drainGrid(planetIndex, cost);
+    else batteryUpkeep += cost;
+  }
   for (const structure of state.structures) {
-    let cost = BUILD_SPECS[structure.kind].upkeepKjPerHour;
-    if (structure.kind === 'greenhouse') {
-      for (const core of structure.cores ?? []) {
-        if (core === 'cooler') cost += COOLER_UPKEEP_KJ_PER_HOUR;
-        else if (core === 'heater') cost += HEATER_UPKEEP_KJ_PER_HOUR;
-        else cost += REALISM_CORE_UPKEEP_KJ_PER_HOUR;
-      }
-      // 设定点：温差越大越贵（15℃ 以内不算人工气候，也不收这份钱）。
-      if (structure.targetTempC !== undefined) {
-        const ambient = ambientAtStructure(system, state, structure);
-        if (ambient !== null) {
-          const delta = Math.abs(structure.targetTempC - ambient);
-          if (delta > ARTIFICIAL_DEADBAND_C) cost += SETPOINT_KJ_PER_DEGREE_HOUR * delta;
-        }
-      }
-    }
-    if (!Number.isFinite(cost) || cost <= 0) continue;
-    const key = gridKeyFor(structure.planetIndex);
-    if (planetHasGrid(state, structure.planetIndex)) {
-      const drained = (grids[key] ?? 0) - cost * hours;
-      if (drained >= 0) grids[key] = drained;
-      else {
-        grids[key] = 0;
-        // 缺口按「每小时」记账：后面统一乘 hours，这里不能再存整段时间的 kJ，
-        // 否则会被乘两次（电网见底的那一小时会按 hours² 扣电池，越等越负）。
-        shortfall[key] = (shortfall[key] ?? 0) + -drained / hours;
-      }
-    } else {
-      batteryUpkeep += cost;
-    }
+    const cost = structureUpkeepKjPerHour(system, state, structure);
+    if (cost <= 0) continue;
+    if (planetHasGrid(state, structure.planetIndex)) drainGrid(structure.planetIndex, cost);
+    else batteryUpkeep += cost;
   }
   let batteryDrain = batteryUpkeep;
   for (const key of Object.keys(shortfall)) batteryDrain += shortfall[key]!;
+  // 电网漏电：按当前存量每母星时 0.1%（空电网不漏）。
+  const leakFactor = Math.pow(1 - GRID_LEAK_PER_HOME_HOUR, hours);
+  for (const key of Object.keys(grids)) {
+    grids[key] = Math.max(0, (grids[key] ?? 0) * leakFactor);
+  }
   const energyKj = Math.min(energyCapOf(state), Math.max(0, state.energyKj + batteryGain - batteryDrain * hours));
   return { ...state, energyKj, grids, lastSettledHomeHours: nowHome };
 }
@@ -1354,12 +1369,48 @@ export function planetHasGrid(state: GameState, planetIndex: number): boolean {
   return Boolean(tower) && structurePowered(state, tower!);
 }
 
-/** 电网容量：本星帆的每小时产能 × 24，最少 100,000、最多 2,000,000。 */
+/**
+ * 一座建筑的输入功率（kJ/母星时）。
+ *
+ * 电网容量与维护费都读它：容量按「负载 × 10」，维护费按它扣电。
+ * 所以面板上写「输入功率」的地方和真正扣钱的必须是同一份算法。
+ */
+export function structureUpkeepKjPerHour(
+  system: StarSystem,
+  state: GameState,
+  structure: StructureRecord,
+): number {
+  let cost = BUILD_SPECS[structure.kind].upkeepKjPerHour;
+  if (structure.kind === 'greenhouse') {
+    for (const core of structure.cores ?? []) {
+      if (core === 'cooler') cost += COOLER_UPKEEP_KJ_PER_HOUR;
+      else if (core === 'heater') cost += HEATER_UPKEEP_KJ_PER_HOUR;
+      else cost += REALISM_CORE_UPKEEP_KJ_PER_HOUR;
+    }
+    // 设定点：温差越大越贵（15℃ 以内不算人工气候，也不收这份钱）。
+    if (structure.targetTempC !== undefined) {
+      const ambient = ambientAtStructure(system, state, structure);
+      if (ambient !== null) {
+        const delta = Math.abs(structure.targetTempC - ambient);
+        if (delta > ARTIFICIAL_DEADBAND_C) cost += SETPOINT_KJ_PER_DEGREE_HOUR * delta;
+      }
+    }
+  }
+  return Number.isFinite(cost) && cost > 0 ? cost : 0;
+}
+
+/**
+ * 电网容量：本星所有已建成用电设备的输入功率之和 × 10，保底 100,000、上限 2,000,000。
+ *
+ * 发电厂（帆、风机、火电）不是负载，不占容量；它们只往电网里灌电。
+ */
 export function gridCapacityFor(system: StarSystem, state: GameState, planetIndex: number): number {
-  const key = gridKeyFor(planetIndex);
-  const sails = state.sails.filter((s) => s.bodyKey === key).length;
-  const perHour = sails * SAIL_KJ_PER_HOME_HOUR;
-  return Math.max(GRID_CAP_MIN_KJ, Math.min(GRID_CAP_MAX_KJ, perHour * GRID_CAP_HOURS));
+  let load = 0;
+  for (const structure of state.structures) {
+    if (structure.planetIndex !== planetIndex) continue;
+    load += structureUpkeepKjPerHour(system, state, structure);
+  }
+  return Math.max(GRID_CAP_MIN_KJ, Math.min(GRID_CAP_MAX_KJ, load * GRID_CAP_PER_LOAD));
 }
 
 /** 采矿机每小时产多少份钨（海拔 800 m 起算，到 4,000 m 封顶）。 */
@@ -1418,7 +1469,10 @@ export const SCAR_SPREAD_HOME_HOURS = 24;
 export function advanceMiners(system: StarSystem, state: GameState, nowMs: number): GameState {
   const nowHome = nowPlanetHours(state, nowMs);
   if (!Number.isFinite(nowHome)) return state;
-  const hours = nowHome - state.lastSettledHomeHours;
+  // 采矿有自己的锚点：settlePower 抢先一步把 lastSettledHomeHours 推到了 now，
+  // 采矿再读它就只能算出 0 小时——4.13.2 之前采矿机因此永远不产矿。
+  const last = state.lastMinerHomeHours ?? nowHome;
+  const hours = nowHome - last;
   if (hours <= 0) return state;
   let gained = 0;
   const mined = { ...state.mined };
@@ -1443,13 +1497,14 @@ export function advanceMiners(system: StarSystem, state: GameState, nowMs: numbe
     siteStores[site.key] = { ...pile, slag: Math.min(SITE_SLAG_CAPACITY_KG, Math.round(slag * 100) / 100) };
     scar[key] = Math.min(1, Math.round(((scar[key] ?? 0) + take * SCAR_PER_TUNGSTEN) * 1000) / 1000);
   }
-  if (gained <= 0) return state;
+  if (gained <= 0) return { ...state, lastMinerHomeHours: nowHome };
   return {
     ...state,
     tungsten: Math.round((state.tungsten + gained) * 100) / 100,
     mined,
     siteStores,
     scar,
+    lastMinerHomeHours: nowHome,
   };
 }
 
@@ -1798,8 +1853,8 @@ export function pipeTargetsFor(kind: StructureRecord['kind']): string[] {
   if (kind === 'pump') return ['purifier'];
   if (kind === 'purifier') return [...STORAGE_KINDS, 'habitat', PIPE_POD_TARGET];
   if (kind === 'atmo_extractor') return ['habitat', PIPE_POD_TARGET];
-  // 动力泵的出口：能装液体/气体的容器，或净化器的进水缓冲。
-  if (kind === 'transfer_pump') return [...STORAGE_KINDS, 'habitat', 'purifier', PIPE_POD_TARGET];
+  // 动力泵的出口：能装液体/气体的容器（仓库、居所、着陆舱、气液转换机的湿仓、火电湿燃料仓），或净化器的进水缓冲。
+  if (kind === 'transfer_pump') return [...STORAGE_KINDS, 'habitat', 'purifier', 'converter', 'fire', PIPE_POD_TARGET];
   return [];
 }
 
@@ -2237,10 +2292,12 @@ export function clampTimeAnchors(state: GameState, nowHome: number): { state: Ga
     'lastCharterHomeHours',
     'lastLowstockHomeHours',
     'lastSettledHomeHours',
+    'lastMinerHomeHours',
     'lastFloraHomeHours',
     'lastTerraHomeHours',
     'lastScarHomeHours',
     'lastIndustryHomeHours',
+    'lastChemicalHomeHours',
     'lastIceHomeHours',
     'lastAnimalHomeHours',
     'lastArmsHomeHours',
@@ -2362,7 +2419,7 @@ export function transitLabel(system: StarSystem, state: GameState): string | nul
   return `第 ${state.location.planetIndex} 行星「${p.name}」`;
 }
 
-/** 部署太阳能帆：必须站在当前行星的陆地上，6,000 kJ，不耗时；产出按这台帆自己的经纬度算。 */
+/** 部署太阳能帆：必须站在当前行星的陆地上，18,000 kJ，不耗时；产出按这台帆自己的经纬度算，每座每小时维护 300 kJ。 */
 export function deploySail(system: StarSystem, state: GameState, nowMs: number): GameState {
   if (state.transit) throw new Error('移动途中不能部署设备。');
   if (!state.location) throw new Error('还不知道自己在哪。');
@@ -2442,28 +2499,37 @@ export const PUMP_WETNESS_BONUS = 0.2;
 export const PUMP_MAX_WETNESS = 0.9;
 
 /**
- * 物质的三态里，「液体/气体」只能待在容器里：堆场是露天料堆，水会渗掉、氧气会跑光。
- * 这四样只能进仓库、居所或着陆舱。
+ * 湿货（液体 + 气体）只能待在容器里：堆场是露天料堆，水会渗掉、气会跑光。
+ * 4.13.0 起不再手写名单，统一问 `resourceClass()`——水、饮用水、液氨、液态甲烷、
+ * 液态乙烯、氧气、氨气、甲烷气、乙烯气、二氧化碳都算湿货。
  */
-export const FLUID_RESOURCES: readonly string[] = ['water', 'water_drink', 'oxygen'];
+export const FLUID_RESOURCES: readonly string[] = WET_RESOURCES;
 
 /**
- * 仓库的「湿区」额度：水和气各有一块独立容量，不占散货的 1,000 kg 大池子。
- * 早期版本仓库只是个 1,000 kg 的通用袋，水氧写进去没有上限，也没有说明。
+ * 仓库的「湿区」额度：每种湿货各有一块独立容量，不占散货的 1,000 kg 大池子。
+ * 没列出来的湿货按 0 算（倒不进去），要加新货就加在这里。
  */
 export const WAREHOUSE_FLUID_CAP: Readonly<Record<string, number>> = {
   water: 300,
   water_drink: 300,
   oxygen: 60,
   o2_bottle: 12,
+  ammonia_liquid: 120,
+  methane_liquid: 120,
+  ethylene_liquid: 120,
+  oxygen_liquid: 120,
+  ammonia_gas: 60,
+  methane_gas: 60,
+  ethylene_gas: 60,
+  carbon_dioxide: 60,
 };
 
 /** 动力泵：跨站点搬液体/气体（一进一出，两根管子，管长与设备管路同为 5 km）。 */
 export const TRANSFER_PUMP_KG_PER_HOUR = 200;
 export const TRANSFER_PUMP_UPKEEP_KJ_PER_HOUR = 60;
 export const TRANSFER_PUMP_TUNGSTEN = 2;
-/** 动力泵能搬的东西：水、饮用水、氧气（氨液这种工业液体走母舰货舱）。 */
-export const PUMPABLE_RESOURCES: readonly string[] = ['water', 'water_drink', 'oxygen'];
+/** 动力泵能搬的东西：所有液体与气体（装好的瓶子、罐子是干料，不在此列）。 */
+export const PUMPABLE_RESOURCES: readonly string[] = WET_RESOURCES;
 
 
 // 温室的气候能力：环境温度在 −50…50℃ 时能把室内压到 0–28℃；
@@ -2562,6 +2628,18 @@ export function sowAt(
   }
   if (!planter && spec.medium === 'water' && site!.kind !== 'water') {
     throw new Error(`${spec.name}是水生的，要种在水边湿地站点上。`);
+  }
+  // 温度门槛（4.11.0）：温度不在这个物种的适应温区里就不许种——模型和面板走同一条路，
+  // 免得 AI 只看距离、把喜温的苗种进冰原。温室算过之后温度才算数。
+  const plantingC = plantingClimateC(system, state, siteKey, nowMs);
+  if (plantingC !== null && (plantingC < spec.tempMinC - 1e-9 || plantingC > spec.tempMaxC + 1e-9)) {
+    const where = planter ? '这只种植盆' : '这个站点';
+    const hint = planter
+      ? '通电的种植盆固定 22℃，这一格不适合它——换一种作物。'
+      : '先建温室（或把温室设定点）把温度拉进这个区间，或者换一个站点、换一种作物。';
+    throw new Error(
+      `${spec.name}的适应温区是 ${spec.tempMinC}…${spec.tempMaxC}℃，${where}现在是 ${round2(plantingC)}℃——种下去就会应激。${hint}`,
+    );
   }
   const planted = nowPlanetHours(state, nowMs);
   const next = [...current];
@@ -2777,7 +2855,11 @@ export function breedAt(
   };
 }
 
-/** 藻肥：取一丛蓝藻的湿重，给目标站点补氮（和一点钾）。这是把固氮搬走的办法。 */
+/**
+ * 藻肥：取一丛会固氮的藻的湿重，给目标站点补氮（和一点钾）。这是把固氮搬走的办法。
+ *
+ * 4.11.0 起蓝藻、硅藻、冰藻都能拌，效力按各自的固氮速率折算（蓝藻 100%、硅藻 50%、冰藻 30%）。
+ */
 export function applyAlgae(
   system: StarSystem,
   state: GameState,
@@ -2790,15 +2872,20 @@ export function applyAlgae(
   if (!target) throw new Error(`没有这个站点：${targetSiteKey}`);
   if (target.kind !== 'land') throw new Error('藻肥泼在旱地上才有意义：湿地站点本来就不缺氮。');
   const colony = (state.plants[colonySiteKey] ?? []).find((p) => p.id === plantId);
-  if (!colony) throw new Error(`这里没有这丛蓝藻：${plantId}`);
-  if (colony.species !== 'cyanobacteria') throw new Error(`${SPECIES[colony.species].name}不固氮：只有蓝藻能做藻肥。`);
+  if (!colony) throw new Error(`这里没有这丛藻：${plantId}`);
+  const scale = algaeFertilizerScale(colony.species);
+  const name = SPECIES[colony.species].name;
+  if (scale <= 0) throw new Error(`${name}不固氮：只有蓝藻、硅藻和冰藻能做藻肥。`);
   if (colony.biomassKg < ALGAE_FERTILIZER_KG) {
-    throw new Error(`这一丛蓝藻才 ${round2(colony.biomassKg)} kg——拌一份藻肥要 ${ALGAE_FERTILIZER_KG} kg，再等它长一会儿。`);
+    throw new Error(`这一丛${name}才 ${round2(colony.biomassKg)} kg——拌一份藻肥要 ${ALGAE_FERTILIZER_KG} kg，再等它长一会儿。`);
   }
   const next = spendEnergy(state, ALGAE_FERTILIZER_KJ, '拌藻肥');
+  const gainN = round3(ALGAE_FERTILIZER_N * scale);
+  const gainK = round3(ALGAE_FERTILIZER_K * scale);
   const cap = Math.max(nutrientCapOf(system, target) || 1, target.nutrients.n);
-  const stock = addNutrients(target.nutrients, { n: ALGAE_FERTILIZER_N, k: ALGAE_FERTILIZER_K }, cap);
+  const stock = addNutrients(target.nutrients, { n: gainN, k: gainK }, cap);
   const kept = { ...colony, biomassKg: round3(colony.biomassKg - ALGAE_FERTILIZER_KG) };
+  const weak = scale < 1 ? `（${name}的肥力是蓝藻的 ${Math.round(scale * 100)}%）` : '';
   return {
     state: {
       ...next,
@@ -2808,7 +2895,7 @@ export function applyAlgae(
         [colonySiteKey]: (next.plants[colonySiteKey] ?? []).map((p) => (p.id === plantId ? kept : p)),
       },
     },
-    text: `拌好一份藻肥，泼在 ${targetSiteKey}：氮 +${ALGAE_FERTILIZER_N}（现在 ${stock.n}）、钾 +${ALGAE_FERTILIZER_K}。那丛蓝藻还剩 ${kept.biomassKg} kg。`,
+    text: `拌好一份${name}肥，泼在 ${targetSiteKey}：氮 +${gainN}（现在 ${stock.n}）、钾 +${gainK}${weak}。那丛${name}还剩 ${kept.biomassKg} kg。`,
   };
 }
 
@@ -2937,14 +3024,35 @@ export const CARRIER_KEY_PREFIX = 'carrier:';
 /** 母舰上不允许造的：要贴地表格子的那几样。 */
 export const CARRIER_BANNED: Array<StructureRecord['kind']> = ['biome_changer', 'miner', 'rectifier'];
 
-export const WIND_COST_KJ = 25_000;
-export const WIND_TUNGSTEN = 3;
+export const WIND_COST_KJ = 18_000;
+export const WIND_TUNGSTEN = 2;
 export const WIND_HOME_HOURS = 0.5;
 export const WIND_KJ_PER_HOUR = 50;
-/** 风暴带（群系 12–16）里的风电量；其他群系只有高海拔（≥3,000 m）有零头。 */
+/** 每颗行星最多几座（4.10.0 起限 10 座，和太阳能帆一样）。 */
+export const WIND_MAX_PER_PLANET = 10;
+/** 风暴带（群系 12–16）里的风电量；高海拔再单独加成。 */
 export const WIND_STORM_KJ_PER_HOUR = 9_000;
-export const WIND_HIGHLAND_KJ_PER_HOUR = 1_500;
+export const WIND_HIGHLAND_KJ_PER_HOUR = 2_500;
 export const WIND_HIGHLAND_MIN_M = 3_000;
+/**
+ * 任意陆地的风电量（4.10.0 起不再「只有风暴带和高山有风」）。
+ *
+ * 键是群系编号：苔原 2、高山 3、沙漠 4、草原 5、稀树草原 6、针叶林 7、
+ * 温带森林 8、热带季雨林 9、热带雨林 10；冰盖走下降风分支，不在表里。
+ */
+export const WIND_LAND_KJ_PER_HOUR: Record<number, number> = {
+  2: 600,
+  3: 1_200,
+  4: 700,
+  5: 800,
+  6: 750,
+  7: 600,
+  8: 650,
+  9: 500,
+  10: 400,
+};
+/** 表里没有的陆地群系（比如未来的新群系）按这个兜底。 */
+export const WIND_LAND_FALLBACK_KJ_PER_HOUR = 500;
 
 export const FIRE_COST_KJ = 8_000;
 export const FIRE_TUNGSTEN = 1;
@@ -2952,15 +3060,26 @@ export const FIRE_HOME_HOURS = 0.2;
 export const FIRE_KJ_PER_HOUR = 80;
 /** 每小时最多烧多少 kg 固体燃料。 */
 export const FIRE_BURN_KG_PER_HOUR = 40;
+/** 火电的湿燃料仓（4.13.0 起）：液氨、液态甲烷、乙烯这些只能装容器里的燃料进这里。 */
+export const FIRE_WET_KG = 60;
+/** 湿燃料每小时最多烧多少 kg——热值高，烧太快。 */
+export const FIRE_WET_BURN_KG_PER_HOUR = 4;
 /** 灰仓容量（灰就是草木灰，能补磷钾）。 */
 export const FIRE_ASH_CAP_KG = 200;
 export const FIRE_ASH_PER_KG = 0.06;
-/** 固体燃料的燃烧值（kJ/kg）。 */
+/** 燃料的燃烧值（kJ/kg）：固体走堆场，液气走火电自己的湿仓。 */
 export const FIRE_FUEL_KJ: Record<string, number> = {
   biomass: 3_750,
   fiber: 2_500,
   charcoal: 6_000,
   dry_food: 3_000,
+  // 4.13.0 起火电也能烧湿燃料：乙烯热值最高，液态甲烷次之，液氨偏低。
+  ethylene_gas: 46_000,
+  ethylene_liquid: 46_000,
+  methane_gas: 50_000,
+  methane_liquid: 50_000,
+  ammonia_gas: 18_000,
+  ammonia_liquid: 18_000,
 };
 
 export const CONVERTER_COST_KJ = 45_000;
@@ -2969,17 +3088,103 @@ export const CONVERTER_HOME_HOURS = 0.5;
 export const CONVERTER_KJ_PER_HOUR = 150;
 /** 每小时转换几个「单位」。 */
 export const CONVERTER_UNITS_PER_HOUR = 2;
+/** 转换机自带的湿仓容量：管子/动力泵把气打进来，它把液体留在里面（4.13.0 起是容器）。 */
+export const CONVERTER_BAY_KG = 60;
 /** 配方：气 ↔ 液，按单位 1:1 换。 */
 export const CONVERTER_RECIPES: Record<string, { gas: string; liquid: string; label: string }> = {
   ammonia: { gas: 'ammonia_gas', liquid: 'ammonia_liquid', label: '氨' },
   methane: { gas: 'methane_gas', liquid: 'methane_liquid', label: '甲烷' },
+  ethylene: { gas: 'ethylene_gas', liquid: 'ethylene_liquid', label: '乙烯' },
   oxygen: { gas: 'oxygen', liquid: 'oxygen_liquid', label: '氧' },
 };
+
+// ── 化学反应室（4.13.0）──────────────────────────────────────────────
+// 四个仓：干进、湿进、干出、湿出。每仓都能被机械臂或管道单独选中——
+// 存储键是 `<房间 id>:<仓名>`，所以 `genesis_store` 与 `genesis_pipe` 直接写这个键就行。
+export const CHEMICAL_ROOM_COST_KJ = 300_000;
+export const CHEMICAL_ROOM_TUNGSTEN = 30;
+export const CHEMICAL_ROOM_HOME_HOURS = 3;
+export const CHEMICAL_ROOM_KJ_PER_HOUR = 1_200;
+export const CHEMICAL_MAX_PER_PLANET = 2;
+
+export const CHEMICAL_BAY_IDS = ['dryIn', 'wetIn', 'dryOut', 'wetOut'] as const;
+export type ChemicalBay = (typeof CHEMICAL_BAY_IDS)[number];
+/** 每个仓的容量（按仓独立计容，不按资源分）。 */
+export const CHEMICAL_BAY_KG = 80;
+export const CHEMICAL_BAY_LABELS: Record<ChemicalBay, string> = {
+  dryIn: '干进仓',
+  wetIn: '湿进仓',
+  dryOut: '干出仓',
+  wetOut: '湿出仓',
+};
+
+export function chemicalBayKey(roomId: string, bay: ChemicalBay): string {
+  return `${roomId}:${bay}`;
+}
+
+export function isWetBay(bay: ChemicalBay): boolean {
+  return bay === 'wetIn' || bay === 'wetOut';
+}
+
+/** 把 `<房间id>:<仓名>` 拆开；不是这个形状就返回 null。 */
+export function parseChemicalBayKey(id: string): { roomId: string; bay: ChemicalBay } | null {
+  const cut = id.lastIndexOf(':');
+  if (cut <= 0) return null;
+  const roomId = id.slice(0, cut);
+  const bay = id.slice(cut + 1) as ChemicalBay;
+  if (!CHEMICAL_BAY_IDS.includes(bay)) return null;
+  return { roomId, bay };
+}
+
+export interface ChemicalRecipe {
+  id: string;
+  label: string;
+  /** 做一批要多少母星时。 */
+  hours: number;
+  /** 做一批要多少 kJ（从背包/电网扣，和别的生产一样）。 */
+  energyKj: number;
+  inputs: { bay: 'dryIn' | 'wetIn'; resource: string; kg: number }[];
+  outputs: { bay: 'dryOut' | 'wetOut'; resource: string; kg: number }[];
+}
+
+/**
+ * 化学反应室的配方。底物按用户口径「产出 2、消耗 1」：合成一次出 2 kg，聚合一次吃 1 kg，
+ * 所以它越跑越富余，可以攒着卖给商人，或者将来接别的产业链。
+ */
+export const CHEMICAL_RECIPES: readonly ChemicalRecipe[] = [
+  {
+    id: 'ethylene',
+    label: '乙烯合成',
+    hours: 4,
+    energyKj: 2_000,
+    inputs: [
+      { bay: 'wetIn', resource: 'water', kg: 8 },
+      { bay: 'dryIn', resource: 'biomass', kg: 6 },
+    ],
+    outputs: [
+      { bay: 'wetOut', resource: 'ethylene_gas', kg: 2 },
+      { bay: 'dryOut', resource: 'substrate', kg: 2 },
+    ],
+  },
+  {
+    id: 'hdpe',
+    label: '聚合',
+    hours: 4,
+    energyKj: 3_000,
+    inputs: [
+      { bay: 'wetIn', resource: 'ethylene_liquid', kg: 4 },
+      { bay: 'dryIn', resource: 'substrate', kg: 1 },
+    ],
+    outputs: [
+      { bay: 'dryOut', resource: 'hdpe', kg: 3 },
+      { bay: 'dryOut', resource: 'chemical_waste', kg: 0.5 },
+    ],
+  },
+];
 
 /** 罐装液氨：一个站点 +0.1 氮；用掉后返还 90% 的钢瓶（向下取整，所以一次用 10 罐返 9 罐）。 */
 export const CANNED_AMMONIA_N = 0.1;
 export const CANNED_RETURN_FRACTION = 0.9;
-
 // 冰盖：站点自带一口 100 L 的冰窖，靠融雪慢慢攒水；水同时给作物当湿润度。
 export const ICE_CELLAR_L = 100;
 export const ICE_MELT_L_PER_HOUR = 0.2;
@@ -3106,10 +3311,14 @@ export const POD_STOCK = { biomass: 40, water_drink: 160, oxygen: 24 } as const;
 /** 着陆舱的警戒线：还能撑这么多母星时就开始提醒（大约两天）。 */
 export const POD_WARN_HOME_HOURS = 48;
 
-/** 电网：容量 = 本星每小时产能 × 24，最少 100,000、最多 2,000,000。 */
-export const GRID_CAP_HOURS = 24;
-export const GRID_CAP_MIN_KJ = 100_000;
+/** 电网：容量 = 本星所有用电设备输入功率之和 × 10，最少 500,000、最多 2,000,000。
+ *  保底给得高一点，是为了「一座电塔先撑住、别一上来就大停电」（4.13.2 起）。 */
+export const GRID_CAP_MIN_KJ = 500_000;
 export const GRID_CAP_MAX_KJ = 2_000_000;
+/** 电网容量 = 本星所有用电设备的输入功率之和 × 这个倍数（4.10.0 起按负载算）。 */
+export const GRID_CAP_PER_LOAD = 10;
+/** 电网每小时漏掉当前存量的这个比例（空电网不漏）。 */
+export const GRID_LEAK_PER_HOME_HOUR = 0.001;
 /** 取电/入网：站在电塔 2,000 km 内，手动申请；每搬一次 10,000 kJ、花 0.1 母星时（= 100,000 kJ/母星时）。 */
 export const GRID_TAP_RANGE_KM = 2_000;
 export const GRID_TAP_KJ_PER_HOUR = 100_000;
@@ -4171,6 +4380,15 @@ export function reviveDemand(state: GameState, people: number): ReviveDemand {
       throw new Error(`这颗行星（${home}）已经有 ${CLOUD_MAX_PER_PLANET} 座【云超算】了：租约按座签，一颗星最多 ${CLOUD_MAX_PER_PLANET} 座。`);
     }
   }
+  if (kind === 'wind') {
+    const home = `p${site.planetIndex}`;
+    const count =
+      state.structures.filter((s) => s.kind === 'wind' && s.planetIndex === site.planetIndex).length +
+      state.builds.filter((b) => b.kind === 'wind' && b.planetIndex === site.planetIndex).length;
+    if (count >= WIND_MAX_PER_PLANET) {
+      throw new Error(`这颗行星（${home}）已经有 ${WIND_MAX_PER_PLANET} 座【风力发电站】了：风机占地方，一颗星最多 ${WIND_MAX_PER_PLANET} 座。`);
+    }
+  }
   if (kind === 'miner') {
     const surface = planet.surface;
     if (!surface || surface.kind !== 'terrestrial') {
@@ -4506,11 +4724,21 @@ export function storeCapacityKg(structure: StructureRecord, resource?: string): 
   }
   // 净化器的原水缓冲：泵把水打进这个内仓，它再从里面取水净化；别的东西不进。
   if (structure.kind === 'purifier') return resource === undefined || resource === 'water' ? PIPE_BUFFER_KG : 0;
+  // 气液转换机自带湿仓：气进、液出，都在这一块里（干料一概不收）。
+  if (structure.kind === 'converter') {
+    if (resource === undefined) return CONVERTER_BAY_KG;
+    return isWetResource(resource) ? CONVERTER_BAY_KG : 0;
+  }
   // 交易终端是「收货口」，不是仓库：只有一小块缓冲，等着商人来拉、或者无人机来搬。
   if (structure.kind === 'terminal') return TERMINAL_BUFFER_KG;
-  // 空天母舰的货舱；火力发电站的灰仓也算一个容器（装的是草木灰）。
+  // 空天母舰的货舱；火力发电站有灰仓（200 kg 草木灰）与湿燃料仓（60 kg 液气）。
   if (structure.kind === 'carrier') return CARRIER_HOLD_KG;
-  if (structure.kind === 'fire') return FIRE_ASH_CAP_KG;
+  if (structure.kind === 'fire') {
+    if (!resource) return FIRE_ASH_CAP_KG + FIRE_WET_KG;
+    if (resource === 'ash') return FIRE_ASH_CAP_KG;
+    if (isWetResource(resource)) return FIRE_WET_KG;
+    return 0;
+  }
   if (structure.kind === 'habitat') {
     const foodCap = HABITAT_CAP.food + HABITAT_CAP.food * DRIED_FOOD_RATIO;
     if (!resource) return foodCap + HABITAT_CAP.water + HABITAT_CAP.oxygen;
@@ -5059,8 +5287,9 @@ export function depositTo(
     const here = state.location ? siteKeyOf(state.location.planetIndex, state.location.latDeg, state.location.lonDeg) : null;
     if (here !== siteKey) throw new Error('站点堆场要走到站点上才能倒。');
     if (FLUID_RESOURCES.includes(resource)) {
+      const cls = resourceClass(resource);
       throw new Error(
-        `水、饮用水和氧气不能倒在堆场上：堆场是露天的，${resource === 'oxygen' ? '氧气会跑光' : '水会渗掉'}。存进这个站点的仓库、居所或着陆舱。`,
+        `液体和气体不能倒在堆场上：堆场是露天的，${cls === 'gas' ? '气会跑光' : '水会渗掉'}。${resourceLabel(resource)}要存进这个站点的仓库、居所、着陆舱或气液转换机的湿仓。`,
       );
     }
     const have = state.inventory[resource] ?? 0;
@@ -5094,6 +5323,30 @@ export function depositTo(
     return {
       state: { ...state, inventory, stores: { ...state.stores, [SHIP_POD_ID]: nextStore } },
       text: `补进了着陆舱：${resource} 现在 ${round3(nextStore[resource] ?? 0)} / ${cap}。睡着的人会接着吃它。`,
+    };
+  }
+  // 化学反应室的四个仓：`<房间id>:<仓名>`，每仓独立计容（干进/湿进/干出/湿出）。
+  const bayRef = parseChemicalBayKey(structureId);
+  if (bayRef) {
+    const room = state.structures.find((s) => s.id === bayRef.roomId && s.kind === 'chemical_room');
+    if (!room) throw new Error(`没有这个化学反应室：${bayRef.roomId}`);
+    const wet = isWetBay(bayRef.bay);
+    if (wet !== isWetResource(resource)) {
+      throw new Error(
+        `「${resourceLabel(resource)}」不能放进${CHEMICAL_BAY_LABELS[bayRef.bay]}：干进/干出只收固体，湿进/湿出只收液体与气体。`,
+      );
+    }
+    const have = state.inventory[resource] ?? 0;
+    if (kg <= 0 || kg > have + 1e-9) throw new Error(`背包里没有那么多${resourceLabel(resource)}。`);
+    const store = { ...(state.stores[structureId] ?? {}) };
+    const roomLeft = CHEMICAL_BAY_KG - storeWeightKg(store);
+    if (kg > roomLeft + 1e-9) throw new Error(`${CHEMICAL_BAY_LABELS[bayRef.bay]}只剩 ${round3(Math.max(0, roomLeft))} kg 空间。`);
+    const inventory = { ...state.inventory, [resource]: round3(have - kg) };
+    if (inventory[resource]! <= 1e-9) delete inventory[resource];
+    const nextStore = { ...store, [resource]: round3((store[resource] ?? 0) + kg) };
+    return {
+      state: { ...state, inventory, stores: { ...state.stores, [structureId]: nextStore } },
+      text: `倒进${room.id}的${CHEMICAL_BAY_LABELS[bayRef.bay]}：${resourceLabel(resource)} ${round3(nextStore[resource] ?? 0)} / ${CHEMICAL_BAY_KG} kg。`,
     };
   }
   const structure = state.structures.find((s) => s.id === structureId);
@@ -5195,6 +5448,28 @@ export function withdrawFrom(
     return {
       state: { ...state, inventory, stores: { ...state.stores, [SHIP_POD_ID]: nextStore } },
       text: `从着陆舱取了 ${kg} kg ${resource}。`,
+    };
+  }
+  const bayRef = parseChemicalBayKey(structureId);
+  if (bayRef) {
+    const room = state.structures.find((s) => s.id === bayRef.roomId && s.kind === 'chemical_room');
+    if (!room) throw new Error(`没有这个化学反应室：${bayRef.roomId}`);
+    const store = state.stores[structureId] ?? {};
+    const have = store[resource] ?? 0;
+    if (kg <= 0 || kg > have + 1e-9) throw new Error(`${CHEMICAL_BAY_LABELS[bayRef.bay]}里没有那么多${resourceLabel(resource)}。`);
+    const weight = inventoryWeight(state);
+    if (weight + kg > INVENTORY_LIMIT_KG + 1e-9) {
+      throw new Error(`背包快满了：现在 ${round3(weight)} kg，上限 ${INVENTORY_LIMIT_KG} kg。`);
+    }
+    const nextStore = { ...store, [resource]: round3(have - kg) };
+    if (nextStore[resource]! <= 1e-9) delete nextStore[resource];
+    return {
+      state: {
+        ...state,
+        inventory: { ...state.inventory, [resource]: round3((state.inventory[resource] ?? 0) + kg) },
+        stores: { ...state.stores, [structureId]: nextStore },
+      },
+      text: `从${room.id}的${CHEMICAL_BAY_LABELS[bayRef.bay]}取了 ${kg} kg ${resourceLabel(resource)}。`,
     };
   }
   const structure = state.structures.find((s) => s.id === structureId);
@@ -5793,6 +6068,13 @@ export const BUILD_SPECS: Record<
     upkeepKjPerHour: CONVERTER_KJ_PER_HOUR,
     tungsten: CONVERTER_TUNGSTEN,
   },
+  chemical_room: {
+    label: '化学反应室',
+    costKj: CHEMICAL_ROOM_COST_KJ,
+    buildHours: CHEMICAL_ROOM_HOME_HOURS,
+    upkeepKjPerHour: CHEMICAL_ROOM_KJ_PER_HOUR,
+    tungsten: CHEMICAL_ROOM_TUNGSTEN,
+  },
 };
 
 /** 这座建筑要吃的钨（份）；蓝图结构优化后 −25%，向下取整、最少 1 份。 */
@@ -5883,6 +6165,39 @@ function ambientAtStructure(system: StarSystem, state: GameState, structure: Str
   return climate.tempC;
 }
 
+/**
+ * 种东西时这个地方的「作物感受温度」：室外温度经过冰窖水、群系改造、温室，
+ * 与 advanceFlora 里给作物用的口径一致；通电的种植盆恒温 22℃。拿不到返回 null。
+ */
+export function plantingClimateC(system: StarSystem, state: GameState, siteKey: string, nowMs: number): number | null {
+  const planter = siteKey.startsWith(PLANTER_KEY_PREFIX)
+    ? state.structures.find((s) => s.kind === 'planter' && s.id === siteKey.slice(PLANTER_KEY_PREFIX.length))
+    : undefined;
+  if (siteKey.startsWith(PLANTER_KEY_PREFIX)) {
+    if (!planter) return null;
+    if (structurePowered(state, planter)) return PLANTER_CLIMATE.tempC;
+  }
+  const site = state.sites.find((s) => s.key === siteKey);
+  if (!site) return null;
+  const planet = system.planets[site.planetIndex - 1];
+  if (!planet || planet.surface.kind !== 'terrestrial') return null;
+  const nowHours = nowPlanetHours(state, nowMs);
+  const climate = withIceWater(
+    site,
+    climateAt(planet.surface, site.latDeg, site.lonDeg, nowHours, yearHomeHoursOf(state), planet.obliquityDeg),
+  );
+  if (state.terra) {
+    const terra = terraClimate(planet.surface, state.terra, site.planetIndex, site.cellI, site.cellJ, climate);
+    climate.tempC = terra.tempC;
+  }
+  const greenhouse = state.structures.find((s) => s.kind === 'greenhouse' && s.siteKey === siteKey);
+  if (greenhouse && structurePowered(state, greenhouse)) {
+    const interior = greenhouseClimate(climate.tempC, greenhouse);
+    if (interior !== null) climate.tempC = interior.tempC;
+  }
+  return climate.tempC;
+}
+
 /** 给温室核心加装气候核心：必须先有温室，一个温室最多一冷一热，10,000 kJ 不耗时。 */
 export type CoreKind = 'cooler' | 'heater' | 'realism';
 
@@ -5944,16 +6259,19 @@ export function advanceFlora(system: StarSystem, state: GameState, nowMs: number
   if (delta <= 0) return { state, events: [] };
   const events: GameEvent[] = [];
   const plants: Record<string, PlantRecord[]> = {};
-  // 固氮：湿地站点上的活蓝藻群，给周围 8 格（含本格）的陆地站点补氮，按受赠站点数均分。
-  // 之前只算「同格」——可同一格不可能既是湿地又是旱地，固氮因此从来没生效过（2.1.0 修）。
-  const waterColonies = new Map<string, number>();
+  // 固氮：湿地站点上会固氮的藻，按**湿重 × 物种速率**给周围 8 格（含本格）的陆地站点补氮，
+  // 按受赠站点数均分。4.9.0 起按重量计（一丛长得越大固得越多）；2.1.0 之前只算「同格」，
+  // 而同一格不可能既是湿地又是旱地，固氮因此从来没生效过。4.11.0 起蓝藻、硅藻、冰藻都能固氮。
+  const waterFix = new Map<string, number>();
   for (const [siteKey, list] of Object.entries(state.plants)) {
     const site = state.sites.find((s) => s.key === siteKey);
     if (!site || site.kind !== 'water') continue;
-    const colonies = list.filter((p) => p.species === 'cyanobacteria' && p.health > 0).length;
-    if (colonies === 0) continue;
+    const perHour = list
+      .filter((p) => nFixationRate(p.species) > 0 && p.health > 0)
+      .reduce((sum, p) => sum + Math.max(0, p.biomassKg) * nFixationRate(p.species), 0);
+    if (perHour <= 0) continue;
     const cell = `${site.cellI}:${site.cellJ}`;
-    waterColonies.set(cell, (waterColonies.get(cell) ?? 0) + colonies);
+    waterFix.set(cell, (waterFix.get(cell) ?? 0) + perHour);
   }
   const landNear = (site: { cellI: number; cellJ: number }): number => {
     let count = 0;
@@ -5964,15 +6282,15 @@ export function advanceFlora(system: StarSystem, state: GameState, nowMs: number
     return Math.max(1, count);
   };
   const nextSites = state.sites.map((site) => {
-    if (site.kind !== 'land' || waterColonies.size === 0) return site;
-    let colonies = 0;
+    if (site.kind !== 'land' || waterFix.size === 0) return site;
+    let perHour = 0;
     for (let di = -1; di <= 1; di += 1) {
       for (let dj = -1; dj <= 1; dj += 1) {
-        colonies += waterColonies.get(`${site.cellI + di}:${site.cellJ + dj}`) ?? 0;
+        perHour += waterFix.get(`${site.cellI + di}:${site.cellJ + dj}`) ?? 0;
       }
     }
-    if (colonies === 0) return site;
-    const fix = (colonies * N_FIXATION_PER_COLONY_HOUR * delta) / landNear(site);
+    if (perHour <= 0) return site;
+    const fix = (perHour * delta) / landNear(site);
     const cap = Math.max(nutrientCapOf(system, site) || 1, site.nutrients.n);
     return { ...site, nutrients: addNutrients(site.nutrients, { n: fix }, cap) };
   });
@@ -7331,6 +7649,7 @@ export function repairGameRaw(raw: unknown): unknown {
     ['fertilizerBought', 0],
     ['lastFloraHomeHours', 0],
     ['lastIndustryHomeHours', 0],
+    ['lastChemicalHomeHours', 0],
     ['lastIceHomeHours', 0],
     ['lastAnimalHomeHours', 0],
     ['lastCharterHomeHours', 0],
@@ -7689,6 +8008,8 @@ export function deserializeGame(system: StarSystem, raw: unknown): GameState {
   if (!Number.isFinite(lastCycleWarnDay)) throw new Error('game.json 的环路提醒日期不合法。');
   const lastIndustryHomeHours = Number((g as { lastIndustryHomeHours?: unknown }).lastIndustryHomeHours ?? 0);
   if (!Number.isFinite(lastIndustryHomeHours)) throw new Error('game.json 的工业结算时刻不合法。');
+  const lastChemicalHomeHours = Number((g as { lastChemicalHomeHours?: unknown }).lastChemicalHomeHours ?? 0);
+  if (!Number.isFinite(lastChemicalHomeHours)) throw new Error('game.json 的化学结算时刻不合法。');
   const lastIceHomeHours = Number((g as { lastIceHomeHours?: unknown }).lastIceHomeHours ?? 0);
   if (!Number.isFinite(lastIceHomeHours)) throw new Error('game.json 的冰窖结算时刻不合法。');
   // 星图是后加的：旧档没有就按「一张没有」处理。
@@ -7702,6 +8023,7 @@ export function deserializeGame(system: StarSystem, raw: unknown): GameState {
     lastArmsHomeHours,
     lastCycleWarnDay,
     lastIndustryHomeHours,
+    lastChemicalHomeHours,
     lastIceHomeHours,
     upgrades: { ...(g.upgrades as Upgrades), telescope, sparkPlug, battery, subagent, blueprints, spectrometer },
     tungsten,
@@ -7977,10 +8299,14 @@ export function gasFractionOf(reading: AtmosphereReading, gas: string): number {
   return reading.composition.find((part) => part.gas === gas)?.fraction ?? 0;
 }
 
-/** 火电站挑燃料：热值从高到低，先烧最值的。 */
-export function pickFireFuel(store: Record<string, number>): { resource: string; have: number } | null {
+/** 火电站挑燃料：热值从高到低，先烧最值的。`wet` 为真只看液气、为假只看固体。 */
+export function pickFireFuel(
+  store: Record<string, number>,
+  wet?: boolean,
+): { resource: string; have: number } | null {
   let best: { resource: string; have: number } | null = null;
   for (const [resource, value] of Object.entries(FIRE_FUEL_KJ)) {
+    if (wet !== undefined && isWetResource(resource) !== wet) continue;
     const have = store[resource] ?? 0;
     if (have <= 0) continue;
     if (!best || value > (FIRE_FUEL_KJ[best.resource] ?? 0)) best = { resource, have };
@@ -8052,9 +8378,10 @@ export function windRateKjPerHour(system: StarSystem, state: GameState, structur
       const strength = Math.min(1, Math.abs(site.latDeg) / 90);
       return Math.round(ICE_WIND_MIN_KJ_PER_HOUR + (ICE_WIND_MAX_KJ_PER_HOUR - ICE_WIND_MIN_KJ_PER_HOUR) * strength);
     }
-    return biome >= 12 && biome <= 16
-      ? WIND_STORM_KJ_PER_HOUR
-      : elevation >= WIND_HIGHLAND_MIN_M ? WIND_HIGHLAND_KJ_PER_HOUR : 0;
+    if (biome >= 12 && biome <= 16) return WIND_STORM_KJ_PER_HOUR;
+    if (elevation >= WIND_HIGHLAND_MIN_M) return WIND_HIGHLAND_KJ_PER_HOUR;
+    // 4.10.0 起任何陆地都有风，按群系给量（400–1,200）。
+    return WIND_LAND_KJ_PER_HOUR[biome] ?? WIND_LAND_FALLBACK_KJ_PER_HOUR;
   }
   if (surface.kind === 'isobaric') {
     if (!carrier) return 0;
@@ -8082,51 +8409,99 @@ export function advanceIndustry(system: StarSystem, state: GameState, nowMs: num
   let next: GameState = { ...state, lastIndustryHomeHours: nowHours };
   let energyKj = next.energyKj;
 
+  /**
+   * 发电设备往哪送：这颗行星有【整流电塔】就进电网（封顶），没有才进电池。
+   * 4.13.2 之前风机与火电直接把电塞进电池，面板上看就是「明明建了电塔，风却先进背包」。
+   * 这里只看电塔存不存在、不看它有没有电——不然电池与电网同时见底时，风机永远启动不了。
+   */
+  const addPower = (planetIndex: number, kj: number): void => {
+    if (!(kj > 0)) return;
+    if (rectifierAt(next, planetIndex)) {
+      const key = gridKeyFor(planetIndex);
+      const cap = gridCapacityFor(system, next, planetIndex);
+      next = { ...next, grids: { ...next.grids, [key]: Math.min(cap, (next.grids[key] ?? 0) + kj) } };
+    } else {
+      energyKj += kj;
+    }
+  };
+
   const writeStore = (key: string, store: Record<string, number>): void => {
     next = next.stores[key] !== undefined
       ? { ...next, stores: { ...next.stores, [key]: store } }
       : { ...next, siteStores: { ...next.siteStores, [key]: store } };
   };
 
-  // 1) 火力发电站
+  // 1) 火力发电站：固体燃料吃站点堆场，液气燃料吃自己的湿仓（4.13.0）。
   for (const fire of next.structures.filter((s) => s.kind === 'fire')) {
-    if (!structurePowered(next, fire)) continue;
+    // 发电不需要先有电：有燃料就烧，烧出来的电按 addPower 分配。
+    const wetKey = fire.id;
+    const wetStore = { ...(next.stores[wetKey] ?? {}) };
     const { key, store } = industryStoreOf(next, fire);
-    const fuel = pickFireFuel(store);
-    if (!fuel) continue;
+    const wetFuel = pickFireFuel(wetStore, true);
+    const dryFuel = pickFireFuel(store, false);
+    const wetHeat = wetFuel ? (FIRE_FUEL_KJ[wetFuel.resource] ?? 0) : 0;
+    const dryHeat = dryFuel ? (FIRE_FUEL_KJ[dryFuel.resource] ?? 0) : 0;
+    if (!wetFuel && !dryFuel) continue;
+    const useWet = wetHeat > dryHeat;
+    const fuel = useWet ? wetFuel! : dryFuel!;
+    const burnCap = useWet ? FIRE_WET_BURN_KG_PER_HOUR : FIRE_BURN_KG_PER_HOUR;
     const room = Math.max(0, FIRE_ASH_CAP_KG - (store.ash ?? 0));
-    const burnable = Math.min(fuel.have, FIRE_BURN_KG_PER_HOUR * hours, room / FIRE_ASH_PER_KG);
+    const burnable = Math.min(fuel.have, burnCap * hours, room / FIRE_ASH_PER_KG);
     if (burnable <= 0) continue;
     const burned = Math.round(burnable * 1000) / 1000;
-    store[fuel.resource] = round3(fuel.have - burned);
-    if ((store[fuel.resource] ?? 0) <= 0) delete store[fuel.resource];
+    if (useWet) {
+      wetStore[fuel.resource] = round3(fuel.have - burned);
+      if ((wetStore[fuel.resource] ?? 0) <= 0) delete wetStore[fuel.resource];
+      next = { ...next, stores: { ...next.stores, [wetKey]: wetStore } };
+    } else {
+      store[fuel.resource] = round3(fuel.have - burned);
+      if ((store[fuel.resource] ?? 0) <= 0) delete store[fuel.resource];
+    }
     store.ash = round3((store.ash ?? 0) + burned * FIRE_ASH_PER_KG);
-    energyKj += burned * (FIRE_FUEL_KJ[fuel.resource] ?? 0);
+    addPower(fire.planetIndex, burned * (FIRE_FUEL_KJ[fuel.resource] ?? 0));
     writeStore(key, store);
   }
 
   // 2) 风力发电站（陆地上看群系与海拔，气态/冰巨星的等气压面上看风速）
   for (const wind of next.structures.filter((s) => s.kind === 'wind')) {
-    if (!structurePowered(next, wind)) continue;
-    energyKj += windRateKjPerHour(system, next, wind) * hours;
+    // 风机同理：风不要电，没电也该转。
+    addPower(wind.planetIndex, windRateKjPerHour(system, next, wind) * hours);
   }
 
-  // 3) 气液转换机
+  // 3) 气液转换机（4.13.0 起是容器：先读自己的湿仓，旧档的堆场气也能读；液体留在自己仓里）
   for (const converter of next.structures.filter((s) => s.kind === 'converter')) {
     if (!structurePowered(next, converter)) continue;
-    const { key, store } = industryStoreOf(next, converter);
-    let changed = false;
+    const ownKey = converter.id;
+    const own = { ...(next.stores[ownKey] ?? {}) };
+    const fallback = industryStoreOf(next, converter);
+    let ownChanged = false;
+    let fallbackChanged = false;
     for (const recipeId of converter.recipes ?? []) {
       const recipe = CONVERTER_RECIPES[recipeId];
       if (!recipe) continue;
-      const units = Math.min(CONVERTER_UNITS_PER_HOUR * hours, store[recipe.gas] ?? 0);
+      const gasOwn = own[recipe.gas] ?? 0;
+      const gasFallback = fallback.key !== ownKey ? fallback.store[recipe.gas] ?? 0 : 0;
+      const room = Math.max(0, CONVERTER_BAY_KG - (own[recipe.liquid] ?? 0));
+      const units = Math.min(CONVERTER_UNITS_PER_HOUR * hours, gasOwn + gasFallback, room);
       if (units <= 0) continue;
-      store[recipe.gas] = round3((store[recipe.gas] ?? 0) - units);
-      if ((store[recipe.gas] ?? 0) <= 0) delete store[recipe.gas];
-      store[recipe.liquid] = round3((store[recipe.liquid] ?? 0) + units);
-      changed = true;
+      let left = units;
+      if (gasOwn > 0) {
+        const used = Math.min(gasOwn, left);
+        own[recipe.gas] = round3(gasOwn - used);
+        if ((own[recipe.gas] ?? 0) <= 0) delete own[recipe.gas];
+        left = round3(left - used);
+        ownChanged = true;
+      }
+      if (left > 0 && fallback.key !== ownKey) {
+        fallback.store[recipe.gas] = round3((fallback.store[recipe.gas] ?? 0) - left);
+        if ((fallback.store[recipe.gas] ?? 0) <= 0) delete fallback.store[recipe.gas];
+        fallbackChanged = true;
+      }
+      own[recipe.liquid] = round3((own[recipe.liquid] ?? 0) + units);
+      ownChanged = true;
     }
-    if (changed) writeStore(key, store);
+    if (ownChanged) next = { ...next, stores: { ...next.stores, [ownKey]: own } };
+    if (fallbackChanged) writeStore(fallback.key, fallback.store);
   }
 
   // 4) 大气提取器抽氨 / 甲烷（抽氧那一路在生命维持链里，保持原样）
@@ -8139,10 +8514,30 @@ export function advanceIndustry(system: StarSystem, state: GameState, nowMs: num
     const reading = atmosphereReadingOf(system, site.planetIndex);
     const name = gas === 'ammonia' ? '氨' : gas === 'methane' ? '甲烷' : gas;
     if (gasFractionOf(reading, name) < 0.005) continue;
-    const { key, store } = industryStoreOf(next, extractor);
     const resource = gas === 'ammonia' ? 'ammonia_gas' : 'methane_gas';
-    store[resource] = round3((store[resource] ?? 0) + hours);
-    writeStore(key, store);
+    // 4.13.0 起气体不进露天堆场：母舰上的提取器进母舰货舱，行星上的进同站点仓库；
+    // 没有容器就抽不出来（散进大气），和藻类产氧一个口径。
+    if (extractor.siteKey.startsWith(CARRIER_KEY_PREFIX)) {
+      const { key, store } = industryStoreOf(next, extractor);
+      const room = Math.max(0, storeCapacityKg(extractor, resource) - (store[resource] ?? 0));
+      const put = Math.min(hours, room);
+      if (put > 0) {
+        store[resource] = round3((store[resource] ?? 0) + put);
+        writeStore(key, store);
+      }
+      continue;
+    }
+    let left = hours;
+    for (const wh of next.structures.filter((s) => s.kind === 'warehouse' && s.siteKey === extractor.siteKey)) {
+      if (left <= 1e-9) break;
+      const store = { ...(next.stores[wh.id] ?? {}) };
+      const room = Math.max(0, storeCapacityKg(wh, resource) - (store[resource] ?? 0));
+      const put = Math.min(room, left);
+      if (put <= 0) continue;
+      store[resource] = round3((store[resource] ?? 0) + put);
+      next = { ...next, stores: { ...next.stores, [wh.id]: store } };
+      left = round3(left - put);
+    }
   }
 
   // 5) 母舰上的人：吃自己的货舱，断了回休眠舱
@@ -8246,6 +8641,84 @@ export function withIceWater(site: Site, climate: ClimateSample): ClimateSample 
 }
 
 /** 冰盖站点：融雪进水窖（0.2 L/母星时），每株作物每小时喝 0.02 L。 */
+/**
+ * 化学反应室（4.13.0）：四个仓、自动匹配配方。
+ * 每母星时按 `CHEMICAL_RECIPES` 的顺序试做，料够、出仓有地方、电量够就做一批；
+ * 干进仓可以直接拿干出仓里的底物（自己产的自己用，不用人手倒）。
+ */
+export function advanceChemicalRooms(
+  system: StarSystem,
+  state: GameState,
+  nowMs: number,
+): { state: GameState; events: GameEvent[] } {
+  const nowHours = nowPlanetHours(state, nowMs);
+  const last = state.lastChemicalHomeHours ?? nowHours;
+  const delta = nowHours - last;
+  if (!(delta > 0)) return { state, events: [] };
+  const hours = Math.min(24, delta);
+  const events: GameEvent[] = [];
+  let next: GameState = { ...state };
+  let energyKj = next.energyKj;
+  // 一次结算最多补 24 小时；没做完的那部分要留到下一次（4.13.0 起 tick 是每小时一步，
+  // 若每次把锚点推到 now，4 小时的配方永远攒不满——这是第一版真踩到的坑）。
+  let consumedHours = 0;
+
+  const readBay = (roomId: string, bay: ChemicalBay): Record<string, number> =>
+    next.stores[chemicalBayKey(roomId, bay)] ?? {};
+  const bayRoom = (roomId: string, bay: ChemicalBay): number =>
+    Math.max(0, CHEMICAL_BAY_KG - storeWeightKg(readBay(roomId, bay)));
+  const take = (roomId: string, bay: ChemicalBay, resource: string, want: number): number => {
+    const key = chemicalBayKey(roomId, bay);
+    const store = { ...(next.stores[key] ?? {}) };
+    const have = store[resource] ?? 0;
+    const used = Math.min(have, want);
+    if (used <= 0) return 0;
+    store[resource] = round3(have - used);
+    if ((store[resource] ?? 0) <= 1e-9) delete store[resource];
+    next = { ...next, stores: { ...next.stores, [key]: store } };
+    return round3(used);
+  };
+  const put = (roomId: string, bay: ChemicalBay, resource: string, kg: number): void => {
+    const key = chemicalBayKey(roomId, bay);
+    const store = { ...(next.stores[key] ?? {}) };
+    store[resource] = round3((store[resource] ?? 0) + kg);
+    next = { ...next, stores: { ...next.stores, [key]: store } };
+  };
+
+  for (const room of next.structures.filter((s) => s.kind === 'chemical_room')) {
+    if (!structurePowered(next, room)) continue;
+    for (const recipe of CHEMICAL_RECIPES) {
+      let batches = Math.min(Math.floor(hours / recipe.hours), Math.floor(energyKj / recipe.energyKj));
+      if (batches <= 0) continue;
+      for (const out of recipe.outputs) {
+        batches = Math.min(batches, Math.floor(bayRoom(room.id, out.bay) / out.kg));
+      }
+      for (const input of recipe.inputs) {
+        const own = readBay(room.id, input.bay)[input.resource] ?? 0;
+        const bonus = input.bay === 'dryIn' && input.resource === 'substrate'
+          ? readBay(room.id, 'dryOut')[input.resource] ?? 0
+          : 0;
+        batches = Math.min(batches, Math.floor((own + bonus) / input.kg));
+      }
+      for (let n = 0; n < batches; n += 1) {
+        for (const input of recipe.inputs) {
+          let left = input.kg;
+          left = round3(left - take(room.id, input.bay, input.resource, left));
+          if (left > 1e-9 && input.bay === 'dryIn' && input.resource === 'substrate') {
+            take(room.id, 'dryOut', input.resource, left);
+          }
+        }
+        for (const out of recipe.outputs) put(room.id, out.bay, out.resource, out.kg);
+        energyKj = round3(energyKj - recipe.energyKj);
+      }
+      if (batches > 0) consumedHours = Math.max(consumedHours, batches * recipe.hours);
+    }
+  }
+  if (energyKj !== next.energyKj) next = { ...next, energyKj: Math.max(0, energyKj) };
+  next = { ...next, lastChemicalHomeHours: nowHours - Math.max(0, hours - consumedHours) };
+  return { state: next, events };
+}
+
 export function advanceIce(system: StarSystem, state: GameState, nowMs: number): { state: GameState; events: GameEvent[] } {
   const nowHours = nowPlanetHours(state, nowMs);
   const last = state.lastIceHomeHours ?? nowHours;

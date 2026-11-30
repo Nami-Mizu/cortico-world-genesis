@@ -10,6 +10,7 @@ import {
   ARM_MAX_PER_PLANET,
   ARM_RANGE_KM,
   BUILD_SPECS,
+  CHEMICAL_BAY_KG,
   CLOUD_COMPUTE_PER_HOUR,
   CLOUD_MAX_PER_PLANET,
   CLOUD_STAFF_NEEDED,
@@ -19,10 +20,11 @@ import {
   HEATER_COST_KJ,
   TERMINAL_BAG_SLOTS,
   TERMINAL_BUFFER_KG,
+  WIND_MAX_PER_PLANET,
   storeCapacityKg,
   type StructureRecord,
 } from './game.ts';
-import { COUNTER_COST_KJ, MONITOR_COST_KJ, SAIL_COST_KJ, SAIL_KJ_PER_HOME_HOUR, SAIL_MAX_PER_PLANET } from './power.ts';
+import { COUNTER_COST_KJ, MONITOR_COST_KJ, SAIL_COST_KJ, SAIL_KJ_PER_HOME_HOUR, SAIL_MAX_PER_PLANET, SAIL_UPKEEP_KJ_PER_HOUR } from './power.ts';
 import { RESOURCE_LABELS, SPECIES } from './flora.ts';
 import { LABOR_YIELD_BONUS, LABOR_YIELD_BONUS_MAX, RESIDENTS_PER_LABOR } from './life.ts';
 import { SELL_GOODS } from './trade.ts';
@@ -160,14 +162,14 @@ const BUILDING_NOTES: Record<string, Note> = {
   miner: {
     aliases: ['矿机', '挖矿'],
     about: '在格子上挖钨，产率跟这一格剩余矿量走（2.0 → 0.2 份/母星时）。',
-    usage: '建在海拔 ≥800 m 的陆地格；同格可叠；配质谱仪找富矿。',
+    usage: '建在海拔 ≥800 m 的陆地格；同格可叠；配质谱仪找富矿。产出的钨直接进背包，按母星时结算（4.13.2 修了「建了却不产」的锚点 bug）。',
     pitfalls: '会留采掘疤（肥力最多掉 60%，疤还会往下坡传）；每挖 10 份钨产 1 kg 尾矿，堆满 500 kg 就停机。',
   },
   rectifier: {
     aliases: ['电塔', '电网'],
     about: '行星电网的节点：把电送到 2,000 km 内的站点，也能替一次性大支出付款（先扣背包，不够再扣本星电网）。',
     usage: '`genesis_install { id: "rectifier" }`；`genesis_grid` 看覆盖，`grid_in` 手动搬 10,000 kJ；建造/升级/奇观/执照等大支出会自动先扣背包、再扣这颗行星的电网。',
-    pitfalls: '搬运有 10% 损耗；超出 2,000 km 就够不着。',
+    pitfalls: '容量 = 本星用电设备的输入功率之和 × 10（保底 500,000、上限 2,000,000），发电厂不占容量；每小时漏当前存量的 0.1%，满了多发的电丢掉；搬运另有 10% 损耗、超出 2,000 km 就够不着。',
   },
   terminal: {
     aliases: ['交易终端', '商人', '收货口'],
@@ -205,6 +207,12 @@ const BUILDING_NOTES: Record<string, Note> = {
     usage: '`genesis_install { id: "transfer_pump" }`（120,000 kJ + 2 份钨）；`genesis_pipe { from: "<泵 id>", to: "<仓库/居所/pod>", input: true }` 接进口，`genesis_pipe { from, to }` 接出口——两头都接上才开搬。',
     pitfalls: '两头都在 5 km 内、同一颗行星；进口不能接交易终端；只搬水、饮用水和氧气，散货它不管。',
   },
+  chemical_room: {
+    aliases: ['反应室', '化学反应室', '乙烯'],
+    about: `一台四仓的化工厂：干进、湿进、干出、湿出各 ${CHEMICAL_BAY_KG} kg，自动按配方做，不用点按钮。`,
+    usage: '`genesis_install { id: "chemical_room" }`（300,000 kJ + 30 份钨，每颗行星最多 2 座）；往 `<房间id>:wetIn` 倒水、`<房间id>:dryIn` 倒生物质，4 母星时后 `wetOut` 出乙烯气、`dryOut` 出底物。四个仓都能被机械臂或动力泵选中。',
+    pitfalls: '干仓只收固体、湿仓只收液体和气体；乙烯两条配方按顺序自动做（先合成、再聚合）；做一次 2,000 / 3,000 kJ，断电就停。',
+  },
 };
 
 const CAPACITY_KINDS: Array<StructureRecord['kind']> = [
@@ -237,7 +245,7 @@ const RESOURCE_NOTES: Record<string, { aliases?: string[]; about: string; usage?
   dry_food: { aliases: ['干粮', '口粮'], about: '封装器压出来的干口粮：1 kg 新鲜食物 → 0.6 kg，保质期 720 母星时。', usage: '封装器压；住人的地方（居所、着陆舱）当饭吃（1 kg 干粮顶 1.67 kg 新鲜）；商人也卖（70 信用点/kg，每天 20 kg，直接进背包）。', pitfalls: '商人收购价只有 45/kg——从商人手里买来再卖回去是亏的。' },
   slag: { aliases: ['尾矿', '矿渣'], about: '挖钨的废料：占地方、不能赚钱，但商人肯收（净价 0）。', usage: '交易终端 `target: "slag"` 自动清；或回填。', pitfalls: '每天收不了多少（50 kg）；堆满 500 kg 采矿机就停。' },
   tungsten: { aliases: ['钨', 'w'], about: '战略金属：几乎所有高级建筑都要消耗。', usage: '采矿机产；商人也卖（700 信用点/份）。', pitfalls: '矿脉有限，挖完那格就没了。' },
-  ash: { aliases: ['草木灰', '灰'], about: '炭化炉与火电站的副产物：补磷、钾、微量元素，不补氮。', usage: '撒进站点：`genesis_fertilize { material: "ash", kg }`（0.05 母星时）；也可整批卖掉。', pitfalls: '别指望它补氮——氮只靠蓝藻、藻肥、罐装液氨。' },
+  ash: { aliases: ['草木灰', '灰'], about: '炭化炉与火电站的副产物：补磷、钾、微量元素，不补氮。', usage: '撒进站点：`genesis_fertilize { material: "ash", kg }`（0.05 母星时）；也可整批卖掉。', pitfalls: '别指望它补氮——氮只靠固氮藻、藻肥、罐装液氨。' },
   fertilizer: { aliases: ['复合肥'], about: '商人卖的混合肥：氮给得少，磷钾微量给得多。', usage: '`genesis_buy { kind: "fertilizer", kg }` 买（每公斤更贵，一天 30 kg），再 `genesis_fertilize { material: "fertilizer", kg }` 撒。', pitfalls: '不能替代氮——氮仍然要靠生物固氮或液氨。' },
   canned_ammonia: { aliases: ['液氨瓶', '罐装液氨'], about: '封装器把液氨装进钢瓶：一罐 +0.1 氮，空钢瓶退回背包。', usage: '`genesis_fertilize { material: "ammonia", kg: 2 }`（kg 是罐数，施到当前站点）。', pitfalls: '要用【封装器】把液氨装罐；钢瓶不够就装不出来。' },
 };
@@ -297,14 +305,29 @@ export const INFO_ENTRIES: InfoEntry[] = (() => {
       facts: [
         `造价：${kj(SAIL_COST_KJ)} + 0 份钨`,
         '施工：立刻（0.1 母星时）',
-        '维护：不耗电',
-        `产出：白天每母星时 ${SAIL_KJ_PER_HOME_HOUR.toLocaleString('en-US')} kJ，夜里 0`,
+        `维护：每座每小时 ${SAIL_UPKEEP_KJ_PER_HOUR} kJ`,
+        `产出：白天每母星时 ${SAIL_KJ_PER_HOME_HOUR.toLocaleString('en-US')} kJ，夜里 0（白天净 ${(SAIL_KJ_PER_HOME_HOUR - SAIL_UPKEEP_KJ_PER_HOUR).toLocaleString('en-US')}）`,
         `上限：每颗行星 ${SAIL_MAX_PER_PLANET} 座`,
       ],
       about: '最便宜的电：只在白天发电，产量按它自己的经纬度算。',
       usage:
         '站在陆地上 `genesis_install { id: "sail" }`。赤道常年一半一半，高纬冬天短、夏天长，极地有极昼极夜——选址是有意义的；经度错开可以让几座帆交替上班。',
       pitfalls: '水里建不了；气态/冰巨星上建不了；夜里不发电，夜里要靠电池或火电。',
+    },
+    {
+      id: 'wind',
+      label: '风力发电站',
+      aliases: ['风电', '风机', '风车', 'wind'],
+      facts: [
+        '跑表见 `genesis_recipes`（造价与维护随 4.10.0 调过）',
+        `上限：每颗行星 ${WIND_MAX_PER_PLANET} 座`,
+        '陆地：风暴带 9,000 · 高山 2,500 · 其余群系 400–1,200 kJ/母星时',
+        '气态/冰巨星：按等气压面的风速 1,800–9,000',
+      ],
+      about: '比帆稳定：白天黑夜都发，但陆地风量看群系，风暴带才吃满。',
+      usage:
+        '`genesis_install { id: "wind" }`（任意陆地；气态/冰巨星要挂在母舰上，`site` 写 `carrier:<母舰 id>`）。和高山、风暴带站点搭配最划算。',
+      pitfalls: `每颗行星最多 ${WIND_MAX_PER_PLANET} 座；没有风暴的林地只有 400–650，回本要靠时间；维护费照扣。有【整流电塔】时电先进电网，没有才进背包。`,
     },
     {
       id: 'monitor',
@@ -405,6 +428,15 @@ export const INFO_ENTRIES: InfoEntry[] = (() => {
       pitfalls: '不采就没有；数据本身不能当电用。',
     },
     {
+      id: 'nitrogen',
+      label: '氮',
+      aliases: ['固氮', 'nutrient n'],
+      about:
+        '四维养分之一，最容易见底的那一维。生物固氮靠水站点上会固氮的藻：蓝藻 0.0002、硅藻 0.0001、冰藻 0.00006 氮 / kg 湿重 / 母星时，均分给 3×3 格内的旱地站点。',
+      usage: '冷星球（冰藻能活的 −20…10℃）也能靠冰藻慢慢补氮；急用就取藻肥（3 kg 一丛）或罐装液氨。',
+      pitfalls: '撒灰、堆肥、复合肥都只补磷钾微量；氮见底只是长得慢（约 ×0.3），不会把苗拖死。',
+    },
+    {
       id: 'charcoal',
       label: '活性炭',
       aliases: ['炭', '木炭', 'charcoal'],
@@ -443,6 +475,46 @@ export const INFO_ENTRIES: InfoEntry[] = (() => {
       about: '封装器把 3,500 L 氧气压进一个钢瓶，钢瓶可以反复用。',
       usage: '封装器产；搬进居所会当场拆开，氧气进内仓、钢瓶退回背包。',
       pitfalls: '钢瓶留在背包里别弄丢，装瓶一次只用一个。',
+    },
+    {
+      id: 'ethylene_gas',
+      label: '乙烯气',
+      aliases: ['乙烯', 'ethylene'],
+      about: '反应室把生水和生物质做成的燃气，也是做 HDPE 的第一步。',
+      usage: '反应室 `wetOut` 产出；用【气液转换器】液化成液态乙烯（1:1，2 单位/时）；也可以直接送进【火力发电站】的湿燃料仓烧掉，46,000 kJ/kg。',
+      pitfalls: '气体只能装容器里（反应室湿仓、仓库湿区、转换机），倒不到露天堆场。',
+    },
+    {
+      id: 'ethylene_liquid',
+      label: '液态乙烯',
+      aliases: ['液乙烯'],
+      about: '液化后的乙烯：聚合做 HDPE 的原料。',
+      usage: '气液转换器把乙烯气液化 1:1，再用动力泵送进反应室 `wetIn`。',
+      pitfalls: '4 kg 液态乙烯 + 1 kg 底物才出 3 kg HDPE，底物不够就停。',
+    },
+    {
+      id: 'substrate',
+      label: '底物',
+      aliases: ['催化剂底物', 'carrier'],
+      about: '反应室用的催化剂载体：合成乙烯时 2 kg 一份产出，聚合时消耗 1 kg。',
+      usage: '存储在反应室 `dryOut`，干进仓可以直接取用；别的配方以后也会用。',
+      pitfalls: '只进不出：合成时多出来，聚合时慢慢吃掉；断了合成，聚合做到一半就停。',
+    },
+    {
+      id: 'hdpe',
+      label: '高密度聚乙烯',
+      aliases: ['HDPE', '高密度乙稀'],
+      about: '高级材料：科技线的云超算、硅谷、轨道镜阵都要用它。',
+      usage: '反应室聚合产；商店高价收（800 信用点/kg，每天 5 kg）。',
+      pitfalls: '聚合要 4 kg 液态乙烯，液化那一步跟不上就供不上。',
+    },
+    {
+      id: 'chemical_waste',
+      label: '化学杂质',
+      aliases: ['杂质', 'waste'],
+      about: '聚合的副产物：占地方，但商人肯按 10 信用点/kg 收。',
+      usage: '交易终端 `target: "chemical_waste"` 自动清；或攒着。',
+      pitfalls: '日限 20 kg，堆多了会占反应室干出仓的 80 kg 额度。',
     },
   ];
 
@@ -565,10 +637,14 @@ export const INFO_ENTRIES: InfoEntry[] = (() => {
       id: 'power_grid',
       label: '行星电网',
       aliases: ['电网', '电塔', 'grid'],
-      facts: ['整流电塔：2,000 km 内 · 手动搬 10,000 kJ / 0.1 母星时 · 损耗 10%'],
-      about: '把电从一个站点搬到另一个站点。',
-      usage: '`genesis_grid` 看、`genesis_grid_in` 搬。',
-      pitfalls: '超出 2,000 km 就够不着；每次搬都有损耗。',
+      facts: [
+        '整流电塔：2,000 km 内 · 手动搬 10,000 kJ / 0.1 母星时 · 损耗 10%',
+        '容量：本星用电设备输入功率之和 × 10（保底 500,000、上限 2,000,000）',
+        '漏电：每母星时掉当前存量的 0.1%',
+      ],
+      about: '把电从一个站点搬到另一个站点，并按负载存电。',
+      usage: '`genesis_grid` 看、`genesis_store { action: "grid_in"/"grid_out" }` 搬；大支出会自动先扣背包再扣本星电网。',
+      pitfalls: '超出 2,000 km 就够不着；每次搬都有损耗；电网满后多发的电直接丢掉，所以要按负载配容量。',
     },
     {
       id: 'bag_slot',

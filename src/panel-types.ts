@@ -137,7 +137,7 @@ export interface GenesisPanelFlora {
     fertility?: number | null;
   }[];
   /** 每株/每群的当前状态（移栽时挑得到具体哪一株）。 */
-  crops?: { site: string; id: string; species: string; name: string; stage: string; progress: number; ripe: boolean; health: number; dead: boolean }[];
+  crops?: { site: string; id: string; species: string; name: string; stage: string; progress: number; ripe: boolean; health: number; dead: boolean; kg?: number }[];
   inventory: { id: string; name: string; amount: number }[];
   bags: { id: string; name: string; count: number; premium: boolean }[];
   /** 种植盆：不占站点、不能当容器，只同时种 3 粒；通电时人工气候。 */

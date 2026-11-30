@@ -13,3 +13,10 @@ export function oxygenLiters(kg: number): number {
 
 /** 着陆舱里「先缺哪一样」的中文名：面板与事件文案共用。 */
 export const POD_LIMIT_LABELS = { food: '口粮', water: '水', oxygen: '氧气' } as const;
+
+/**
+ * 会固氮的藻（4.11.0 起三种都能固氮，速率不同）。
+ * 放在这里而不是 `flora.ts`，是因为面板要按它决定「取藻肥」按钮出在哪几行，
+ * 而浏览器包不该为此把整份物种表打进去。
+ */
+export const ALGAE_FIXER_SPECIES = ['cyanobacteria', 'diatom', 'ice_alga'] as const;

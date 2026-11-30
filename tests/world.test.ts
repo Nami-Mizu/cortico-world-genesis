@@ -14,6 +14,8 @@ import {
   SEALER_STORE_RESOURCES,
   SHIP_POD_ID,
   advanceCharter,
+  advanceFlora,
+  advanceIndustry,
   advanceLife,
   assertPipeWiring,
   beginBatteryUpgrade,
@@ -37,6 +39,10 @@ import {
   resumeTime,
   reviveDemand,
   energyAvailable,
+  GRID_CAP_PER_LOAD,
+  GRID_CAP_MIN_KJ,
+  GRID_LEAK_PER_HOME_HOUR,
+  gridCapacityFor,
   gridKeyFor,
   payEnergy,
   WONDER_SPECS,
@@ -44,18 +50,31 @@ import {
   setStructurePipe,
   settlePower,
   startGame,
+  tick,
   storeCapacityKg,
   clampTimeAnchors,
   setSpeed,
   waitFor,
+  WIND_MAX_PER_PLANET,
+  windRateKjPerHour,
+  advanceChemicalRooms,
+  CHEMICAL_BAY_KG,
+  CHEMICAL_RECIPES,
+  chemicalBayKey,
+  parseChemicalBayKey,
+  plantingClimateC,
+  sowAt,
+  applyAlgae,
   type GameState,
   type StructureRecord,
 } from '../src/game.ts';
+import { SAIL_COST_KJ, SAIL_KJ_PER_HOME_HOUR, SAIL_UPKEEP_KJ_PER_HOUR } from '../src/power.ts';
 import { createSystem } from '../src/system.ts';
 import { oxygenLiters } from '../src/units.ts';
 import { infoText } from '../src/info.ts';
+import { inspectPlantText } from '../src/inspect.ts';
 import { protocolStatus } from '../src/protocol.ts';
-import { advancePlant, growthFactor, harvestPlant, newPlant, NUTRIENT_GROWTH_FLOOR, resourceLabel, waterFactorOf, type PlantRecord } from '../src/flora.ts';
+import { advancePlant, COLONY_HARVEST_FRACTION, growthFactor, harvestPlant, newPlant, NUTRIENT_GROWTH_FLOOR, N_FIXATION_SPECIES, nFixationRate, resourceLabel, waterFactorOf, type PlantRecord, type SpeciesId } from '../src/flora.ts';
 import { PIPE_BUFFER_KG, SEALER_CAPACITY_KG, KILN_CAPACITY_KG } from '../src/life.ts';
 import { BATTERY_LEVELS, batteryCapacityKj, cloudRentRate, hoursUntilShopOpen } from '../src/trade.ts';
 import type { GenesisPanelState } from '../src/panel-types.ts';
@@ -358,10 +377,10 @@ describe('Genesis World', () => {
 
     const colonyPlant = { ...newPlant('algae-1', 'cyanobacteria', genes, 0), biomassKg: 1.05, health: 100 };
     const colony = harvestPlant(colonyPlant, 0.5, 1);
-    // 收走 (1.05 − 0.05 接种量) 的 60% = 0.6 kg，主产物与生物质各一份。
+    // 收走 (1.05 − 0.05 接种量) 的一半 = 0.5 kg（4.8.3 起从六成改成五成），主产物与生物质各一份。
     expect(colony.resource).toBe('phycocyanin');
-    expect(colony.resourceKg).toBe(0.6);
-    expect(colony.biomassKg).toBe(0.6);
+    expect(colony.resourceKg).toBe(0.5);
+    expect(colony.biomassKg).toBe(0.5);
   });
 
   it('养分见底只减速：不进应激、不掉血、也不会停死（3.8.2）', () => {
@@ -386,6 +405,186 @@ describe('Genesis World', () => {
     const grown = advancePlant(algae, ocean, 24);
     expect(grown.plant.biomassKg).toBeGreaterThan(0.5);
     expect(grown.plant.stress).toBe(false);
+  });
+
+  it('藻群长到九成就算成熟，不会卡在 98% 收不了（4.8.2）', () => {
+    const genes = { tempOptC: 30, waterNeed: 0.5, growthRate: 1, yield: 1, climateTolerance: 0 };
+    const climate = { tempC: 30, wetness: 0.8, fertility: 0.8, nutrients: { n: 5, p: 5, k: 5, trace: 5 } };
+    // 1.5 kg 是蓝藻的理论上限，1.4 kg 已经是 93%——旧逻辑里 stage 永远是生长。
+    const colony: PlantRecord = { ...newPlant('algae-ripe', 'cyanobacteria', genes, 0), biomassKg: 1.4, progress: 1.4 / 1.5, health: 100 };
+    const grown = advancePlant(colony, climate, 1);
+    expect(grown.plant.stage).toBe('ripe');
+    expect(grown.events.some((e) => e.type === 'ripe')).toBe(true);
+
+    const card = inspectPlantText(grown.plant, climate, 'p1@0,0');
+    expect(card).toContain('可以收了');
+
+    const cut = harvestPlant(grown.plant, 0.8, 1);
+    // 4.8.3：收一半（(1.4 − 0.05) × 0.5 = 0.675，两位小数记 0.68），留一半继续长。
+    expect(cut.biomassKg).toBe(0.68);
+    expect(COLONY_HARVEST_FRACTION).toBe(0.5);
+    expect(cut.plant?.stage).toBe('vegetative');
+    // 收完还会继续长。
+    const again = advancePlant(cut.plant!, climate, 5);
+    expect(again.plant.biomassKg).toBeGreaterThan(cut.plant!.biomassKg);
+  });
+
+  it('蓝藻固氮按湿重算：长得越壮、种得越多，补氮越快（4.9.0）', () => {
+    const NOW = 1_700_000_000_000;
+    const system = createSystem({ seed: 778899, starMass: 1, planetCount: 4, maxMoons: 2 });
+    const base = startGame(system, { starName: '长庚', homeName: '栖原' }, NOW);
+    const genes = { tempOptC: 30, waterNeed: 0.5, growthRate: 1, yield: 1, climateTolerance: 0 };
+    const landSite = {
+      key: 'p1@0.0,0.0',
+      planetIndex: base.homePlanetIndex,
+      latDeg: 0,
+      lonDeg: 0,
+      cellI: 10,
+      cellJ: 10,
+      kind: 'land' as const,
+      foundedHomeHours: 0,
+      nutrients: { n: 0.01, p: 0.01, k: 0.01, trace: 0.01 },
+    };
+    const waterSite = { ...landSite, key: 'p1@0.0,0.1', latDeg: 0, lonDeg: 0.1, cellI: 10, cellJ: 11, kind: 'water' as const };
+    const startHours = nowPlanetHours(base, NOW);
+    const gain = (kg: number): { fixed: number; state: GameState } => {
+      const state: GameState = {
+        ...base,
+        sites: [landSite, waterSite],
+        plants: { [waterSite.key]: [{ ...newPlant('c1', 'cyanobacteria', genes, 0), biomassKg: kg, health: 100 }] },
+        lastFloraHomeHours: startHours,
+      };
+      const out = advanceFlora(system, state, NOW + 10 * base.msPerPlanetHour);
+      const land = out.state.sites.find((s) => s.key === landSite.key)!;
+      return { fixed: land.nutrients.n - 0.01, state: out.state };
+    };
+    // 10 小时、一丛 0.4 kg：0.4 × 0.0002 × 10 = 0.0008 氮。
+    const small = gain(0.4);
+    expect(small.fixed).toBeCloseTo(0.0008, 6);
+    // 同一段时间、一丛 1.6 kg 是四倍（按重量，不是按「群数」）。
+    expect(gain(1.6).fixed / small.fixed).toBeCloseTo(4, 3);
+  });
+
+  it('三种藻都固氮，速率按物种排（4.11.0）', () => {
+    const NOW = 1_700_000_000_000;
+    const system = createSystem({ seed: 778899, starMass: 1, planetCount: 4, maxMoons: 2 });
+    const base = startGame(system, { starName: '长庚', homeName: '栖原' }, NOW);
+    const genes = { tempOptC: 30, waterNeed: 0.5, growthRate: 1, yield: 1, climateTolerance: 0 };
+    const landSite = {
+      key: 'p1@0.0,0.0',
+      planetIndex: base.homePlanetIndex,
+      latDeg: 0,
+      lonDeg: 0,
+      cellI: 10,
+      cellJ: 10,
+      kind: 'land' as const,
+      foundedHomeHours: 0,
+      nutrients: { n: 0.01, p: 0.01, k: 0.01, trace: 0.01 },
+    };
+    const waterSite = { ...landSite, key: 'p1@0.0,0.1', latDeg: 0, lonDeg: 0.1, cellI: 10, cellJ: 11, kind: 'water' as const };
+    const startHours = nowPlanetHours(base, NOW);
+    const fixedBy = (species: SpeciesId): number => {
+      const state: GameState = {
+        ...base,
+        sites: [landSite, waterSite],
+        plants: { [waterSite.key]: [{ ...newPlant('c1', species, genes, 0), biomassKg: 1, health: 100 }] },
+        lastFloraHomeHours: startHours,
+      };
+      const out = advanceFlora(system, state, NOW + 10 * base.msPerPlanetHour);
+      return out.state.sites.find((s) => s.key === landSite.key)!.nutrients.n - 0.01;
+    };
+    // 1 kg · 10 小时：蓝藻 0.002、硅藻 0.001、冰藻 0.0006。
+    expect(fixedBy('cyanobacteria')).toBeCloseTo(0.002, 6);
+    expect(fixedBy('diatom')).toBeCloseTo(0.001, 6);
+    expect(fixedBy('ice_alga')).toBeCloseTo(0.0006, 6);
+    expect(nFixationRate('moss')).toBe(0);
+    expect(N_FIXATION_SPECIES).toEqual(['cyanobacteria', 'diatom', 'ice_alga']);
+  });
+
+  it('藻肥三种固氮藻都能取，效力按速率折算（4.11.0）', () => {
+    const NOW = 1_700_000_000_000;
+    const system = createSystem({ seed: 778899, starMass: 1, planetCount: 4, maxMoons: 2 });
+    const base = startGame(system, { starName: '长庚', homeName: '栖原' }, NOW);
+    const genes = { tempOptC: 30, waterNeed: 0.5, growthRate: 1, yield: 1, climateTolerance: 0 };
+    const landSite = {
+      key: 'p1@0.0,0.0',
+      planetIndex: base.homePlanetIndex,
+      latDeg: 0,
+      lonDeg: 0,
+      cellI: 10,
+      cellJ: 10,
+      kind: 'land' as const,
+      foundedHomeHours: 0,
+      nutrients: { n: 0.01, p: 0.01, k: 0.01, trace: 0.01 },
+    };
+    const waterSite = { ...landSite, key: 'p1@0.0,0.1', latDeg: 0, lonDeg: 0.1, cellI: 10, cellJ: 11, kind: 'water' as const };
+    const before = (species: SpeciesId) => {
+      const state: GameState = {
+        ...base,
+        sites: [landSite, waterSite],
+        plants: { [waterSite.key]: [{ ...newPlant('c1', species, genes, 0), biomassKg: 3.4, health: 100 }] },
+        energyKj: 5000,
+      };
+      const out = applyAlgae(system, state, landSite.key, waterSite.key, 'c1');
+      return {
+        n: out.state.sites.find((s) => s.key === landSite.key)!.nutrients.n - 0.01,
+        text: out.text,
+      };
+    };
+    expect(before('cyanobacteria').n).toBeCloseTo(0.02, 4);
+    expect(before('diatom').n).toBeCloseTo(0.01, 4);
+    expect(before('ice_alga').n).toBeCloseTo(0.006, 4);
+    expect(before('diatom').text).toContain('硅藻');
+  });
+
+  it('种之前先量温度：不在该物种适应温区就直接拒绝，温室算过之后才作数（4.11.0）', () => {
+    const NOW = 1_700_000_000_000;
+    const system = createSystem({ seed: 424242, starMass: 1, planetCount: 4, maxMoons: 2 });
+    const base = startGame(system, { starName: '长庚', homeName: '栖原' }, NOW);
+    // 找一个真实站点坐标建站，量出它现在的温度。
+    let founded: { state: GameState; siteKey: string } | undefined;
+    for (const lat of [60, -60, 20, -20, 0]) {
+      for (const lon of [0, 40, -40, 90]) {
+        try {
+          const out = foundSite(system, base, lat, lon, NOW);
+          founded = { state: out.state, siteKey: out.state.sites[out.state.sites.length - 1]!.key };
+          break;
+        } catch {
+          // 这一格建不了站（海面/冰盖/太挤），换一个。
+        }
+      }
+      if (founded) break;
+    }
+    expect(founded).toBeDefined();
+    const { state, siteKey } = founded!;
+    const temp = plantingClimateC(system, state, siteKey, NOW);
+    expect(temp).not.toBeNull();
+    const t = temp!;
+    // 喜热的蕨类（40–80℃）在非热站点一定越界。
+    const hotBag = { id: 'bag-hot', species: 'hot_fern' as SpeciesId, genes: { tempOptC: 60, waterNeed: 0.4, growthRate: 1, yield: 1, climateTolerance: 0 }, count: 5, packagingKg: 0.02, premium: false };
+    const withBag: GameState = { ...state, seedBags: [...state.seedBags, hotBag] };
+    expect(() => sowAt(system, withBag, siteKey, hotBag.id, 1, NOW)).toThrow(/适应温区/);
+    // 换一种温区覆盖当前温度的作物就能种下去。
+    const fitSpecies: SpeciesId = t <= 0 ? 'polar_moss' : t <= 40 ? 'lichen' : 'hot_fern';
+    const fitBag = { ...hotBag, id: 'bag-fit', species: fitSpecies, genes: { ...hotBag.genes, tempOptC: t } };
+    const planted = sowAt(system, { ...withBag, seedBags: [...withBag.seedBags, fitBag] }, siteKey, fitBag.id, 1, NOW);
+    expect(planted.text).toContain('种下');
+    // 温室把温度压到 22℃ 之后，原来被拒的物种就能种了（同一条检查，面板也走它）。
+    const greenhouse: StructureRecord = {
+      id: 'gh-1',
+      kind: 'greenhouse',
+      siteKey,
+      planetIndex: state.sites.find((s) => s.key === siteKey)!.planetIndex,
+      builtHomeHours: 0,
+      targetTempC: 22,
+      cores: ['heater'],
+    };
+    const warmed: GameState = { ...withBag, structures: [...withBag.structures, greenhouse], energyKj: 100_000 };
+    if (t !== 22) {
+      const mossBag = { ...hotBag, id: 'bag-moss', species: 'moss' as SpeciesId };
+      const ok = sowAt(system, { ...warmed, seedBags: [...warmed.seedBags, mossBag] }, siteKey, mossBag.id, 1, NOW);
+      expect(ok.text).toContain('种下');
+    }
   });
 
   it('亚适应激只掉到 25%，出耐受区间才会枯死（3.8.3）', () => {
@@ -962,5 +1161,195 @@ describe('Genesis World', () => {
     const purifier: StructureRecord = { id: 'pur-1', kind: 'purifier', siteKey, planetIndex: home, builtHomeHours: 0 };
     const state: GameState = { ...base, structures: [purifier], inventory: { charcoal: 5 } };
     expect(() => depositTo(state, 'pur-1', 'charcoal', 1)).toThrow(/净化器不存料/);
+  });
+
+  it('帆有维护费、风到处都有、电网按负载算并漏电（4.10.0）', () => {
+    const system = createSystem({ seed: 2718281, starMass: 1, planetCount: 4, maxMoons: 2 });
+    const t0 = 1_700_000_000_000;
+    const base = startGame(system, { starName: '长庚', homeName: '栖原' }, t0);
+    const home = base.homePlanetIndex;
+    const siteKey = `p${home}@0.0,0.0`;
+
+    // 帆：更贵、白天 4,000、维护 300；风机限 10 座；电网按负载 ×10、漏 0.1%。
+    expect(SAIL_COST_KJ).toBe(18_000);
+    expect(SAIL_KJ_PER_HOME_HOUR).toBe(4_000);
+    expect(SAIL_UPKEEP_KJ_PER_HOUR).toBe(300);
+    expect(WIND_MAX_PER_PLANET).toBe(10);
+    expect(GRID_CAP_PER_LOAD).toBe(10);
+    expect(GRID_LEAK_PER_HOME_HOUR).toBe(0.001);
+
+    // 电网容量：空负载保底 500,000（4.13.2 起，防大停电）；负载 ×10 超过保底才按负载算。
+    const empty: GameState = { ...base, structures: [] };
+    expect(GRID_CAP_MIN_KJ).toBe(500_000);
+    expect(gridCapacityFor(system, empty, home)).toBe(500_000);
+    const miners = (n: number): StructureRecord[] =>
+      Array.from({ length: n }, (_, i) => ({ id: `m${i}`, kind: 'miner', siteKey, planetIndex: home, builtHomeHours: 0 }) as StructureRecord);
+    expect(gridCapacityFor(system, { ...empty, structures: miners(10) }, home)).toBe(500_000);
+    // 每台采矿机 800 kJ/时 → 100 台 80,000 → 800,000，超过保底。
+    expect(gridCapacityFor(system, { ...empty, structures: miners(100) }, home)).toBe(800_000);
+    // 上限仍是 2,000,000。
+    expect(gridCapacityFor(system, { ...empty, structures: miners(400) }, home)).toBe(2_000_000);
+
+    // 电网漏电：100,000 存一小时，扣 0.1%（100）与电塔维护 200。
+    const tower: StructureRecord = { id: 'rect-1', kind: 'rectifier', siteKey, planetIndex: home, builtHomeHours: 0 };
+    const stored: GameState = {
+      ...base,
+      energyKj: 0,
+      grids: { [gridKeyFor(home)]: 100_000 },
+      structures: [tower],
+      lastSettledHomeHours: nowPlanetHours(base, t0),
+    };
+    const leaked = settlePower(system, stored, t0 + base.msPerPlanetHour);
+    expect(leaked.grids[gridKeyFor(home)]!).toBeCloseTo(100_000 - 200 - 100, 0);
+
+    // 风：脚下的陆地至少能发一点电（4.10.0 之前非风暴带非高山是 0）。
+    // 着陆点可能在水面上，先找一块能建站的陆地。
+    let founded: GameState | null = null;
+    for (let lat = -60; lat <= 60 && !founded; lat += 10) {
+      for (let lon = -180; lon < 180 && !founded; lon += 10) {
+        try {
+          founded = foundSite(system, base, lat, lon, t0).state;
+        } catch {
+          /* 水面或太陡，换一格 */
+        }
+      }
+    }
+    if (!founded) throw new Error('这张地表找不到能建站的陆地');
+    const homeSite = founded.sites[0]!;
+    const wind: StructureRecord = { id: 'wind-1', kind: 'wind', siteKey: homeSite.key, planetIndex: homeSite.planetIndex, builtHomeHours: 0 };
+    expect(windRateKjPerHour(system, { ...founded, structures: [wind] }, wind)).toBeGreaterThan(0);
+  });
+
+  it('化学反应室：四个仓各自计容，水+生物质自动做成乙烯（4.13.0）', () => {
+    const system = createSystem({ seed: 606060, starMass: 1, planetCount: 4, maxMoons: 2 });
+    const T0 = 1_700_000_000_000;
+    const base = startGame(system, { starName: '长庚', homeName: '栖原' }, T0);
+    const room: StructureRecord = {
+      id: 'chem-1',
+      kind: 'chemical_room',
+      siteKey: 'p1@0,0',
+      planetIndex: 1,
+      builtHomeHours: 0,
+    };
+    const wetKey = chemicalBayKey('chem-1', 'wetIn');
+    const dryKey = chemicalBayKey('chem-1', 'dryIn');
+    const wetOut = chemicalBayKey('chem-1', 'wetOut');
+    const dryOut = chemicalBayKey('chem-1', 'dryOut');
+    expect(parseChemicalBayKey(wetKey)).toEqual({ roomId: 'chem-1', bay: 'wetIn' });
+    expect(parseChemicalBayKey('chem-1:nope')).toBeNull();
+    expect(parseChemicalBayKey('chem-1')).toBeNull();
+
+    const state: GameState = {
+      ...base,
+      energyKj: 100_000,
+      structures: [room],
+      stores: { [wetKey]: { water: 8 }, [dryKey]: { biomass: 6 } },
+      lastChemicalHomeHours: nowPlanetHours(base, T0),
+    };
+    // 干进仓不收液体：分类错了要当场拒绝。
+    expect(() => depositTo({ ...state, inventory: { water: 1 } }, dryKey, 'water', 1)).toThrow(/不能放进干进仓/);
+
+    const res = advanceChemicalRooms(system, state, T0 + 4 * base.msPerPlanetHour);
+    expect(res.state.stores[wetOut]?.ethylene_gas).toBeCloseTo(2, 3);
+    expect(res.state.stores[dryOut]?.substrate).toBeCloseTo(2, 3);
+    expect(res.state.stores[wetKey]?.water).toBeUndefined();
+    expect(res.state.stores[dryKey]?.biomass).toBeUndefined();
+    expect(res.state.energyKj).toBeCloseTo(98_000, 0);
+    // 四仓各 80 kg：仓满时不再往里塞。
+    expect(CHEMICAL_BAY_KG).toBe(80);
+    expect(CHEMICAL_RECIPES.map((r) => r.id)).toEqual(['ethylene', 'hdpe']);
+
+    // 聚合：液态乙烯 + 底物（干出仓里的底物能被直接取用）。
+    const polyState: GameState = {
+      ...state,
+      stores: { [wetKey]: { ethylene_liquid: 4 }, [dryKey]: {}, [dryOut]: { substrate: 1 } },
+      lastChemicalHomeHours: nowPlanetHours(base, T0),
+    };
+    const poly = advanceChemicalRooms(system, polyState, T0 + 4 * base.msPerPlanetHour);
+    expect(poly.state.stores[dryOut]?.hdpe).toBeCloseTo(3, 3);
+    expect(poly.state.stores[dryOut]?.chemical_waste).toBeCloseTo(0.5, 3);
+  });
+
+  it('火电也能烧湿燃料：乙烯从自己的湿仓烧，每小时最多 4 kg（4.13.0）', () => {
+    const system = createSystem({ seed: 778811, starMass: 1, planetCount: 4, maxMoons: 2 });
+    const T0 = 1_700_000_000_000;
+    const base = startGame(system, { starName: '长庚', homeName: '栖原' }, T0);
+    const fire: StructureRecord = {
+      id: 'fire-1',
+      kind: 'fire',
+      siteKey: 'p1@0,0',
+      planetIndex: 1,
+      builtHomeHours: 0,
+    };
+    expect(storeCapacityKg(fire, 'ethylene_gas')).toBe(60);
+    expect(storeCapacityKg(fire, 'ammonia_liquid')).toBe(60);
+    expect(storeCapacityKg(fire, 'biomass')).toBe(0);
+    const state: GameState = {
+      ...base,
+      energyKj: 1_000,
+      structures: [fire],
+      stores: { 'fire-1': { ethylene_gas: 20 } },
+      sites: [{
+        key: 'p1@0,0', planetIndex: 1, latDeg: 0, lonDeg: 0,
+        cellI: 18, cellJ: 36, kind: 'land', foundedHomeHours: 0,
+        nutrients: { n: 0, p: 0, k: 0, trace: 0 },
+      }],
+      lastIndustryHomeHours: nowPlanetHours(base, T0),
+    };
+    const res = advanceIndustry(system, state, T0 + base.msPerPlanetHour);
+    // 湿燃料每小时最多 4 kg，热值 46,000 kJ/kg。
+    expect(res.state.stores['fire-1']?.ethylene_gas).toBeCloseTo(16, 3);
+    expect(res.state.energyKj).toBeCloseTo(185_000, 0);
+  });
+
+  it('风机发的电先进电网；采矿机按自己的锚点结算，不再被 settlePower 吃掉时长（4.13.2）', () => {
+    const NOW = 1_700_000_000_000;
+    const system = createSystem({ seed: 313131, starMass: 1, planetCount: 4, maxMoons: 2 });
+    const base = startGame(system, { starName: '长庚', homeName: '栖原' }, NOW);
+    let founded: { state: GameState; siteKey: string } | undefined;
+    for (const lat of [60, -60, 20, -20, 0]) {
+      for (const lon of [0, 40, -40, 90]) {
+        try {
+          const out = foundSite(system, base, lat, lon, NOW);
+          founded = { state: out.state, siteKey: out.state.sites[out.state.sites.length - 1]!.key };
+          break;
+        } catch {
+          // 海面/冰盖，换一格。
+        }
+      }
+      if (founded) break;
+    }
+    expect(founded).toBeDefined();
+    const { state: foundedState, siteKey } = founded!;
+    const home = base.homePlanetIndex;
+    const tower: StructureRecord = { id: 'tower-1', kind: 'rectifier', siteKey, planetIndex: home, builtHomeHours: 0 };
+    const wind: StructureRecord = { id: 'wind-1', kind: 'wind', siteKey, planetIndex: home, builtHomeHours: 0 };
+    const anchored = (structures: StructureRecord[]): GameState => ({
+      ...foundedState,
+      energyKj: 10_000,
+      structures,
+      lastIndustryHomeHours: nowPlanetHours(foundedState, NOW),
+      lastSettledHomeHours: nowPlanetHours(foundedState, NOW),
+      lastMinerHomeHours: nowPlanetHours(foundedState, NOW),
+    });
+    // 有电塔：风进电网，电池不动。
+    const withGrid = advanceIndustry(system, anchored([tower, wind]), NOW + foundedState.msPerPlanetHour);
+    expect(withGrid.state.grids[gridKeyFor(home)] ?? 0).toBeGreaterThan(0);
+    expect(withGrid.state.energyKj).toBeCloseTo(10_000, 0);
+    // 没有电塔：风进电池。
+    const noGrid = advanceIndustry(system, anchored([wind]), NOW + foundedState.msPerPlanetHour);
+    expect(noGrid.state.energyKj).toBeGreaterThan(10_000);
+
+    // 采矿：加一台海拔够高的采矿机，走完整 tick 两小时后钨会涨（4.13.2 之前恒为 0 小时）。
+    const mining: GameState = {
+      ...anchored([]),
+      structures: [{ id: 'miner-1', kind: 'miner', siteKey, planetIndex: home, builtHomeHours: 0 }],
+      lastSettledHomeHours: nowPlanetHours(foundedState, NOW),
+      lastMinerHomeHours: nowPlanetHours(foundedState, NOW),
+    };
+    const before = mining.tungsten;
+    const after = tick(system, mining, NOW + 2 * foundedState.msPerPlanetHour);
+    expect(after.state.tungsten).toBeGreaterThan(before);
+    expect(after.state.lastMinerHomeHours).toBeGreaterThan(nowPlanetHours(foundedState, NOW));
   });
 });

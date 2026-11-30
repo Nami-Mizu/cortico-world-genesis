@@ -39,6 +39,12 @@ export { GenesisStore } from './store.ts';
 export { GameStore } from './game-store.ts';
 export {
   advanceFlora,
+  advanceChemicalRooms,
+  CHEMICAL_BAY_KG,
+  CHEMICAL_BAY_LABELS,
+  CHEMICAL_RECIPES,
+  chemicalBayKey,
+  parseChemicalBayKey,
   advanceArms,
   advanceMiners,
   advanceTerminals,
@@ -129,6 +135,10 @@ export {
   GRID_TAP_KJ_PER_CALL,
   GRID_TAP_RANGE_KM,
   GRID_LOSS_FACTOR,
+  GRID_CAP_PER_LOAD,
+  GRID_LEAK_PER_HOME_HOUR,
+  WIND_MAX_PER_PLANET,
+  structureUpkeepKjPerHour,
   TUNGSTEN_PRICE_CREDITS,
   ENERGY_BLOCK_KJ,
   ENERGY_BLOCK_CREDITS,
@@ -167,7 +177,7 @@ export {
   type SpeciesId,
 } from './flora.ts';
 export { creditTier, dailyLimitFor, buildSlotsFor, nextSubagentLevel, subagentLevel, nextSparkPlugLevel, nextTelescopeLevel, shopOpen, shopWindowText, sparkPlugLevel, sparkPlugOutputKj, telescopeLevel, telescopeLimitFactor, telescopeWindow, GENERATOR_BASE_KJ, SELL_GOODS, BUY_GOODS, SPARK_PLUG_LEVELS, SPARK_PLUG_MAX_LEVEL, TELESCOPE_LEVELS, TELESCOPE_MAX_LEVEL, BATTERY_LEVELS, BATTERY_MAX_LEVEL, BATTERY_BASE_CAPACITY_KJ, batteryLevel, nextBatteryLevel, batteryCapacityKj, SUBAGENT_LEVELS, SUBAGENT_MAX_LEVEL, BASE_BUILD_SLOTS } from './trade.ts';
-export { MONITOR_COST_KJ, SAIL_COST_KJ, SAIL_KJ_PER_HOME_HOUR, SAIL_MAX_PER_PLANET } from './power.ts';
+export { MONITOR_COST_KJ, SAIL_COST_KJ, SAIL_KJ_PER_HOME_HOUR, SAIL_MAX_PER_PLANET, SAIL_UPKEEP_KJ_PER_HOUR } from './power.ts';
 export { daylightHomeHoursAt, planetSunBody, sunPosition, type SunBody, type SunPosition } from './sun.ts';
 export {
   formatTime,
@@ -209,3 +219,15 @@ export { PROTOCOL_TASKS, CHAPTER_TITLES, protocolStatus, protocolDone, protocolC
 
 export { ProfileStore, PROFILE_SCHEMA, FUEL_RESOURCE, RECREATE_ENERGY_KJ, RECREATE_FUEL_KG, RECREATE_SAMPLES, consumeRecreate, exportProfile, recreateBlockers } from './profile.ts';
 export type { Profile, ProfileStoreOptions } from './profile.ts';
+
+export {
+  resourceClass,
+  isWetResource,
+  isLiquidResource,
+  isGasResource,
+  resourceClassLabel,
+  LIQUIDS,
+  GASES,
+  WET_RESOURCES,
+  type ResourceClass,
+} from './resources.ts';

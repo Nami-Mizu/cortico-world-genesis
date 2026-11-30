@@ -7,6 +7,10 @@ import { surfaceDistanceKm } from './travel.ts';
 import type { GenesisConfigSection } from './config.ts';
 import { GENESIS_CONFIG_GROUP } from './config.ts';
 import {
+  CHEMICAL_BAY_IDS,
+  CHEMICAL_BAY_KG,
+  CHEMICAL_BAY_LABELS,
+  chemicalBayKey,
   beginInterstellar,
   beginSurfaceMove,
   bodyProbeId,
@@ -118,6 +122,7 @@ import {
   spectrometerCard,
   spectrometerScan,
   buyMerchandise,
+  GRID_LEAK_PER_HOME_HOUR,
   gridCapacityFor,
   gridKeyFor,
   planetHasGrid,
@@ -168,7 +173,7 @@ import { climateAt, siteKeyOf, type Site } from './site.ts';
 import { BUY_GOODS, PREMIUM_SEED_PRICE_CREDITS, SELL_GOODS, batteryCapacityKj, buyDailyLimitFor, cloudRentRate, creditTier, dayIndexOf, fertilizerPriceKj, randomSeedPriceKj, sellPriceTable, shopOpen, shopWindowText, telescopeWindow } from './trade.ts';
 import { BUILD_SPECS, applyAsh, applyFertilizer, buyFertilizer, compostAt, deserializeGame, serializeGame, useCanned } from './game.ts';
 import { assertSave } from './schema.ts';
-import { GENERATOR_COOLDOWN_MS } from './power.ts';
+import { GENERATOR_COOLDOWN_MS, SAIL_COST_KJ, SAIL_KJ_PER_HOME_HOUR, SAIL_UPKEEP_KJ_PER_HOUR } from './power.ts';
 import { GameStore } from './game-store.ts';
 import { GENESIS_DEFAULTS, GENESIS_LIMITS, validateSpec, type GenesisSpec, type StarSystem, type TerrestrialSurface } from './model.ts';
 import type { GenesisBody, GenesisDraft, GenesisPanelProtocol, GenesisPanelState, GenesisPlanetRow, GenesisProtocolPanel, GenesisShopOrder, GenesisShopPanel, GenesisShopRow, GenesisSurfaceMap } from './panel-types.ts';
@@ -502,10 +507,11 @@ const INSTALL_PARAMETERS = {
         'pump', 'warehouse', 'drone_cluster', 'rocket', 'kiln', 'purifier', 'sealer', 'atmo_extractor',
         'habitat', 'mutation_room', 'cold_store', 'inert_room', 'setpoint', 'miner', 'rectifier', 'terminal',
         'storage_terminal', 'arm', 'planter', 'duty', 'fence', 'scarecrow', 'feed_trough',
-        'carrier', 'wind', 'fire', 'converter', 'transfer_pump',
+        'carrier', 'wind', 'fire', 'converter', 'transfer_pump', 'chemical_room',
       ],
       description:
-        '装什么：monitor=环境监测器（150,000 kJ）；counter=凌日计数器；sail=太阳能帆（6,000 kJ，建在脚下这块陆地上，产量按经纬度算）；' +
+        '装什么：monitor=环境监测器（150,000 kJ）；counter=凌日计数器；sail=太阳能帆（18,000 kJ，建在脚下这块陆地上，白天 4,000 kJ/母星时、每座每小时维护 300 kJ，产量按经纬度算）；' +
+        'chemical_room=化学反应室（300,000 kJ + 30 钨；四个仓干进/湿进/干出/湿出，各 80 kg，地址是 <房间id>:dryIn / :wetIn / :dryOut / :wetOut；自动做乙烯与高密度聚乙烯）；' +
         'planter=种植盆（8,000 kJ，不用钨：只能同时种 3 粒，通电就夹在 22℃/湿度 0.7；人工基质养分固定、不能施肥也不消耗——极热极冷母星的第一口粮）；' +
         'greenhouse=温室核心；biome_changer=群系改变器；cooler=制冷核心；heater=制热核心；pump=水泵；' +
         'warehouse=仓库（只能建在陆地站点，1,000 kg）；drone_cluster=无人机集群（要 serves 一个仓库，远程取货 100 kJ/kg）；rocket=运载火箭（250 kg，星际航行时跟着走）；' +
@@ -514,7 +520,7 @@ const INSTALL_PARAMETERS = {
         'cold_store=冷库（120,000 kJ，+200 kg，腐烂 ×0.5，300 kJ/母星时）；inert_room=惰性气体室（45,000 kJ + 2 kg 纤维，+120 kg，腐烂 ×0.75，不耗电；' +
         '要求所在天体惰性气体 ≥ 68% 且氧气 ≤ 22%）；' +
         'miner=采矿机（40,000 kJ + 2 份钨，只能建在岩石行星海拔 800 m 以上的陆地，采钨）；' +
-        'rectifier=整流电塔（40,000 kJ + 2 份钨，一颗行星只能一座；帆发的电进本地电网，靠近才能手动搬运，10% 损耗）；' +
+        'rectifier=整流电塔（40,000 kJ + 2 份钨，一颗行星只能一座；发电设备发的电进本地电网，保底容量 500,000 kJ，靠近才能手动搬运，10% 损耗）；' +
         'terminal=交易终端（60,000 kJ + 2 份钨，只能建在陆地；连着无人机集群后，每天商人开张时自动卖 target 指定的资源，' +
         '并且可以自动买 buySpecies 指定的随机种子，货先落在终端自己的缓冲里——干散 200 kg、种子 20 袋，满了就不收）。' +
         'storage_terminal=仓储终端（20,000 kJ + 1 份钨；不是仓库，是一张编排表：决定哪几个容器、按什么优先级喂给交易终端，' +
@@ -523,7 +529,7 @@ const INSTALL_PARAMETERS = {
         'items 是资源白名单，不传就全搬；改线用 genesis_link）。' +
         'carrier=空天母舰（60,000 kJ + 40 份钨，哪里都能造；气态/冰巨星唯一的落脚点：300 kg 货舱 + 20 袋位，最多挂 6 座子建筑（温室、种植盆、提取器、封装器、转换机、风机都行，群系改变器/采矿机/电塔不行），' +
         '能住 10 个人（叫醒时选它当 structureId，人从母舰自己的货舱吃饭）；子建筑的 siteKey 写成 carrier:<母舰 id>）。' +
-        'wind=风力发电站（25,000 kJ + 3 份钨；陆地上：风暴带群系 9,000 kJ/母星时，海拔 3,000 m 以上 1,500，其余 0；' +
+        'wind=风力发电站（18,000 kJ + 2 份钨，每颗行星最多 10 座；陆地上：风暴带群系 9,000 kJ/母星时，海拔 3,000 m 以上 2,500，其余陆地按群系 400–1,200；' +
         '建在气态/冰巨星的等气压面上（挂在母舰、site 写 carrier:<母舰 id>）则按风速折算，最低 1,800、最高 9,000——母舰上装一台就能自己供电）。' +
         'fire=火力发电站（8,000 kJ + 1 份钨；烧生物质/纤维/木炭/干粮，40 kg/母星时，灰进自带灰仓（200 kg）。不能再从背包直接烧生物质，要发电就得建它）。' +
         'converter=气液转换机（45,000 kJ + 3 份钨；按 recipes 白名单把 gas 变 liquid：ammonia/methane/oxygen）。' +
@@ -705,7 +711,7 @@ export const GENESIS_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
   },
   {
     name: 'genesis_plant',
-    description: '把一袋种子种到站点上（一袋 5 粒/5 群）。水生藻类要种在水边湿地的站点上。',
+    description: '把一袋种子种到站点上（一袋 5 粒/5 群）。水生藻类要种在水边湿地的站点上；站点当前温度（温室算过之后）不在这个物种的适应温区里会被直接拒绝——先建温室/调设定点，或换站点、换物种。',
     tags: ['write'],
     parameters: PLANT_PARAMETERS,
   },
@@ -979,7 +985,7 @@ export const GENESIS_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
       '"ash" 草木灰（背包 kg，补磷钾与微量、不补氮，0.05 母星时）；' +
       '"fertilizer" 复合肥（背包 kg，氮少、磷钾微量多）；' +
       '"ammonia" 罐装液氨（传罐数，一罐 +0.1 氮，空钢瓶退回背包）；' +
-      '"algae" 藻肥（从一丛蓝藻取 3 kg，给旱地 +0.02 氮 +0.005 钾，200 kJ，要 colony）。' +
+      '"algae" 藻肥（从一丛固氮藻取 3 kg，给旱地补氮：蓝藻 +0.02、硅藻 +0.01、冰藻 +0.006，200 kJ，要 colony）。' +
       '不传 material 就列出背包里现有多少、这块地最缺哪一维。',
     tags: ['write'],
     parameters: {
@@ -994,11 +1000,11 @@ export const GENESIS_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
         kg: {
           type: 'number',
           minimum: 0,
-          description: '公斤数；material=ammonia 时是罐数。不传默认 1（algae 固定一份，取 3 kg 蓝藻）。',
+          description: '公斤数；material=ammonia 时是罐数。不传默认 1（algae 固定一份，取 3 kg 藻）。',
         },
         site: { type: 'string', description: '施到哪块站点。不传就用当前/脚下站点。' },
-        colony: { type: 'string', description: 'material=algae 时：哪一丛蓝藻（id）。' },
-        colonySite: { type: 'string', description: 'material=algae 时：蓝藻所在的湿地站点，不传就自己找。' },
+        colony: { type: 'string', description: 'material=algae 时：哪一丛固氮藻（id）。' },
+        colonySite: { type: 'string', description: 'material=algae 时：那丛藻所在的湿地站点，不传就自己找。' },
       },
       required: [],
     },
@@ -1317,7 +1323,7 @@ export class GenesisWorld implements World {
       `  ash（草木灰）：背包 ${round3(inv.ash ?? 0)} kg\n` +
       `  fertilizer（复合肥）：背包 ${round3(inv.fertilizer ?? 0)} kg\n` +
       `  ammonia（罐装液氨）：这段地 ${cans} 罐\n` +
-      `  algae（藻肥）：要从一丛 5 kg 以上的蓝藻取 3 kg，给旱地补氮\n` +
+      `  algae（藻肥）：要从一丛 3 kg 以上的固氮藻取 3 kg，给旱地补氮（蓝藻 100%、硅藻 50%、冰藻 30%）\n` +
       `现在土里：氮 ${n.n}、磷 ${n.p}、钾 ${n.k}、微量 ${n.trace}；最缺的是${worst[0]}（${worst[1]}）。\n` +
       `用法：genesis_fertilize { material: "ash", kg: 5 }。`
     );
@@ -1372,7 +1378,7 @@ export class GenesisWorld implements World {
           id: 'farm',
           title: '农场',
           description: '站点、作物、种子、温室、种植盆、围栏与喂食槽。建站要先走到有地的地方。',
-          getMethods: ['state', 'site', 'plant', 'harvest', 'inspect', 'breed', 'transplant', 'remove', 'fertilize', 'install', 'store', 'flora'],
+          getMethods: ['state', 'site', 'plant', 'harvest', 'inspect', 'breed', 'transplant', 'remove', 'fertilize', 'algae', 'install', 'store', 'flora'],
         },
         {
           id: 'industry',
@@ -1700,8 +1706,6 @@ export class GenesisWorld implements World {
         return this.floraAction('remove', args);
       case 'breed':
         return this.floraAction('breed', args);
-      case 'algae':
-        return this.floraAction('algae', args);
       case 'inspect':
         return this.floraAction('inspect', args);
       case 'burn':
@@ -1734,6 +1738,8 @@ export class GenesisWorld implements World {
         return this.fertilizerFromPanel(args[0]);
       case 'fertilize':
         return this.fertilizeFromPanel(args[0], args[1]);
+      case 'algae':
+        return this.algaeFromPanel(args[0], args[1]);
       case 'survey':
         return this.surveyFromPanel();
       case 'terrain':
@@ -1771,6 +1777,39 @@ export class GenesisWorld implements World {
     this.game = put.state;
     await this.saveGame();
     return { text: put.text, state: await this.panelState() };
+  }
+
+  /**
+   * 面板「取藻肥」：一丛固氮藻 → 就近的一块旱地站点。
+   *
+   * 目标站点不传就用「那丛藻所在格周围的旱地」——和固氮的 3×3 邻域同一套判定，
+   * 玩家在湿地站点上点按钮就能直接把氮泼到隔壁地里，不用先去点那块地。
+   */
+  private async algaeFromPanel(rawColony: unknown, rawColonySite: unknown): Promise<{ text: string; state: GenesisPanelState }> {
+    await this.sync();
+    const system = await this.readSystem();
+    if (!system || !this.game) throw new Error('还没有创世。');
+    const colonySite = typeof rawColonySite === 'string' ? rawColonySite : undefined;
+    const found = this.findPlant(this.game, rawColony, colonySite);
+    const colonySiteRecord = this.game.sites.find((s) => s.key === found.siteKey);
+    if (!colonySiteRecord) throw new Error(`找不到这丛藻所在的站点：${found.siteKey}`);
+    const near = this.game.sites
+      .filter(
+        (s) =>
+          s.kind === 'land' &&
+          Math.abs(s.cellI - colonySiteRecord.cellI) <= 1 &&
+          Math.abs(s.cellJ - colonySiteRecord.cellJ) <= 1,
+      )
+      .sort((a, b) => {
+        const da = Math.abs(a.cellI - colonySiteRecord.cellI) + Math.abs(a.cellJ - colonySiteRecord.cellJ);
+        const db = Math.abs(b.cellI - colonySiteRecord.cellI) + Math.abs(b.cellJ - colonySiteRecord.cellJ);
+        return da - db;
+      })[0];
+    if (!near) throw new Error('这丛藻周围没有旱地站点：藻肥要泼在旱地上，先把湿地旁边的站点建起来。');
+    const result = applyAlgae(system, this.game, near.key, found.siteKey, found.plant.id);
+    this.game = result.state;
+    await this.saveGame();
+    return { text: result.text, state: await this.panelState() };
   }
 
   /** 面板「装/建」：走同一条 genesis_install，人类和模型用一套规则。 */
@@ -2618,6 +2657,8 @@ export class GenesisWorld implements World {
                   name: SPECIES[p.species].name,
                   stage: p.stage,
                   progress: Math.round(p.progress * 100) / 100,
+                  // 藻群按湿重显示：藻肥要 3 kg 一丛，玩家得看得见还差多少。
+                  kg: Math.round(p.biomassKg * 1000) / 1000,
                   ripe: p.stage === 'ripe',
                   health: Math.round(p.health * 100) / 100,
                   dead: p.stage === 'withering' || p.health < REMOVE_MIN_HEALTH,
@@ -3338,7 +3379,7 @@ export class GenesisWorld implements World {
     const key = gridKeyFor(planetIndex);
     const stored = Math.floor(game.grids[key] ?? 0);
     if (!tower) {
-      return `本地电网：这颗星还没有【整流电塔】——帆发的电直接进电池，设备也没法在本地取电。`;
+      return `本地电网：这颗星还没有【整流电塔】——发电设备（帆、风机、火电）发的电直接进电池，设备也没法在本地取电。`;
     }
     const site = game.sites.find((s) => s.key === tower.siteKey);
     let distance = 0;
@@ -3346,8 +3387,9 @@ export class GenesisWorld implements World {
       distance = surfaceDistanceKm(site.latDeg, site.lonDeg, loc.latDeg, loc.lonDeg);
     }
     const cap = gridCapacityFor(this.system!, game, planetIndex);
+    const leakNow = Math.round(stored * GRID_LEAK_PER_HOME_HOUR);
     const reachable = distance <= GRID_TAP_RANGE_KM;
-    const head = `本地电网：${stored.toLocaleString('en-US')} / ${cap.toLocaleString('en-US')} kJ`;
+    const head = `本地电网：${stored.toLocaleString('en-US')} / ${cap.toLocaleString('en-US')} kJ（每小时漏当前存量的 0.1%，现在约 ${leakNow.toLocaleString('en-US')} kJ；存满了多发的电会丢掉）`;
     return reachable
       ? `${head}（电塔就在 ${distance.toFixed(0)} km 外，可以申请搬电：每 ${GRID_TAP_HOME_HOURS} 母星时最多 ${GRID_TAP_KJ_PER_CALL.toLocaleString('en-US')} kJ，损耗 10%）。`
       : `${head}（电塔在 ${tower.siteKey}，离你 ${distance.toFixed(0)} km——走到 ${GRID_TAP_RANGE_KM} km 以内才能搬电）。`;
@@ -3479,14 +3521,14 @@ export class GenesisWorld implements World {
             await this.saveGame();
             const planet = system.planets[next.location!.planetIndex - 1]!;
             const here = next.sails.filter((s) => s.bodyKey === `p${next.location!.planetIndex}`).length;
-            return `太阳能帆已部署：${displayName(next, planet.id)} 的 (${next.location!.latDeg.toFixed(1)}°, ${next.location!.lonDeg.toFixed(1)}°)，扣 6,000 kJ。这颗行星现在有 ${here} 台帆。` +
-              `它所在的纬度决定每天照多久：白天每母星时产 7,000 kJ，夜里不产。\n${this.energyLine(next)}`;
+            return `太阳能帆已部署：${displayName(next, planet.id)} 的 (${next.location!.latDeg.toFixed(1)}°, ${next.location!.lonDeg.toFixed(1)}°)，扣 ${SAIL_COST_KJ.toLocaleString('en-US')} kJ。这颗行星现在有 ${here} 台帆。` +
+              `它所在的纬度决定每天照多久：白天每母星时产 ${SAIL_KJ_PER_HOME_HOUR.toLocaleString('en-US')} kJ、维护 ${SAIL_UPKEEP_KJ_PER_HOUR} kJ，夜里不产。\n${this.energyLine(next)}`;
           }
           if (id === 'greenhouse' || id === 'biome_changer' || id === 'pump' || id === 'warehouse' || id === 'rocket'
             || id === 'kiln' || id === 'purifier' || id === 'sealer' || id === 'atmo_extractor'
             || id === 'habitat' || id === 'mutation_room' || id === 'cold_store' || id === 'inert_room'
             || id === 'miner' || id === 'rectifier' || id === 'terminal' || id === 'storage_terminal' || id === 'arm'
-            || id === 'planter' || id === 'fence' || id === 'scarecrow' || id === 'feed_trough' || id === 'duty' || id === 'carrier' || id === 'wind' || id === 'fire' || id === 'converter' || id === 'tour_line' || id === 'souvenir' || id === 'compute_array' || id === 'heavy_water' || id === 'enrichment' || id === 'cloud_cluster' || id === 'transfer_pump') {
+            || id === 'planter' || id === 'fence' || id === 'scarecrow' || id === 'feed_trough' || id === 'duty' || id === 'carrier' || id === 'wind' || id === 'fire' || id === 'converter' || id === 'tour_line' || id === 'souvenir' || id === 'compute_array' || id === 'heavy_water' || id === 'enrichment' || id === 'cloud_cluster' || id === 'transfer_pump' || id === 'chemical_room') {
             const rawSite = typeof args.site === 'string' ? args.site.trim() : '';
             const siteKey = rawSite.startsWith('carrier:')
               ? rawSite
@@ -4179,7 +4221,8 @@ export class GenesisWorld implements World {
         lines.push(`【site:${key}】${stuff}（${round3(storeWeightKg(store))} / ${SITE_STORE_CAPACITY_KG} kg）`);
       }
     }
-    if (containers.length === 0) {
+    const rooms = game.structures.filter((s) => s.kind === 'chemical_room');
+    if (containers.length === 0 && rooms.length === 0) {
       lines.push('（还没有仓库或火箭。仓库用 genesis_install id: "warehouse" 建在陆地站点上。）');
       return lines.join('\n');
     }
@@ -4194,6 +4237,19 @@ export class GenesisWorld implements World {
       const note = c.kind === 'sealer' || c.kind === 'kiln' ? '，每样各 200 kg 仓' : '';
       const pipeNote = c.kind === 'purifier' && !c.pipesOut ? '，但没接出口管（不产水）' : '';
       lines.push(`【${c.id}】${where}${drone}：${stuff}（${used} / ${cap} kg${note}${pipeNote}）`);
+    }
+    // 化学反应室的四个仓：每个仓单独一行，地址就是 <房间id>:<仓名>。
+    for (const room of rooms) {
+      const parts = CHEMICAL_BAY_IDS.map((bay) => {
+        const store = game.stores[chemicalBayKey(room.id, bay)] ?? {};
+        const stuff =
+          Object.entries(store)
+            .filter(([, kg]) => kg > 0)
+            .map(([k, kg]) => `${resourceLabel(k)} ${round3(kg)} kg`)
+            .join('、') || '空';
+        return `${CHEMICAL_BAY_LABELS[bay]} ${stuff}（${round3(storeWeightKg(store))} / ${CHEMICAL_BAY_KG} kg，地址 ${room.id}:${bay}）`;
+      });
+      lines.push(`【${room.id}】化学反应室 ${room.siteKey}：${parts.join('；')}`);
     }
     return lines.join('\n');
   }

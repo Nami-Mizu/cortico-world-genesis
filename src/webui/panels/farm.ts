@@ -5,12 +5,18 @@
  */
 import type { WebUiPanel } from 'cortico/web/shared/client-panel.ts';
 import type { GenesisPanelState } from '../../panel-types.ts';
+import { ALGAE_FIXER_SPECIES } from '../../units.ts';
 import { text } from '../i18n.ts';
 import { createShell, emptyText } from '../shell.ts';
 import { errorText } from '../ui-kit.ts';
 
 function num(value: number, digits = 0): string {
   return value.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
+}
+
+/** 会固氮的藻：只有它们有「取藻肥」按钮，也只在它们身上显示湿重。 */
+function isFixer(species: string): boolean {
+  return (ALGAE_FIXER_SPECIES as readonly string[]).includes(species);
 }
 
 const panel: WebUiPanel = {
@@ -142,11 +148,29 @@ const panel: WebUiPanel = {
         rowEl.append(
           ctx.ui.h('span', crop.dead ? 'gx-bad' : 'gx-num', label),
           ctx.ui.h('span', 'gx-dim', `${stageLabel(crop.stage)} ${Math.round(crop.progress * 100)}%`),
+          ...(isFixer(crop.species) && typeof crop.kg === 'number'
+            ? [ctx.ui.h('span', 'gx-dim', `${Math.round(crop.kg * 1000) / 1000} kg`)]
+            : []),
           ctx.ui.h('span', health, `健康 ${Math.round(crop.health)}`),
         );
         const buttons: HTMLElement[] = [];
         if (crop.ripe) buttons.push(ctx.ui.button('收', { size: 'sm', onClick: () => void act('harvest', [crop.site, crop.id]) }));
         buttons.push(ctx.ui.button('详情', { size: 'sm', onClick: () => void act('inspect', [crop.id, crop.site]) }));
+        if (isFixer(crop.species)) {
+          // 藻肥入口：三种会固氮的藻都能拌，效力按物种折算。
+          const kg = crop.kg ?? 0;
+          const enough = kg >= 3;
+          const scale = crop.species === 'cyanobacteria' ? 1 : crop.species === 'diatom' ? 0.5 : 0.3;
+          const gainN = Math.round(0.02 * scale * 1000) / 1000;
+          const gainK = Math.round(0.005 * scale * 1000) / 1000;
+          const btn = ctx.ui.button(enough ? '取藻肥' : `取藻肥（还差 ${Math.max(0, Math.round((3 - kg) * 100) / 100)} kg）`, {
+            size: 'sm',
+            onClick: () => void act('algae', [crop.id, crop.site]),
+          });
+          btn.disabled = !enough || crop.dead;
+          btn.title = `拌一份藻肥要 3 kg ${crop.name}湿重，会就地泼到旁边的旱地站点上（氮 +${gainN}、钾 +${gainK}${scale < 1 ? `，${crop.name}的肥力是蓝藻的 ${Math.round(scale * 100)}%` : ''}）。`;
+          buttons.push(btn);
+        }
         if (!crop.dead) {
           buttons.push(ctx.ui.button('留种', { size: 'sm', onClick: () => void act('breed', [crop.id, crop.site]) }));
           buttons.push(ctx.ui.button('移栽', { size: 'sm', onClick: () => void act('transplant', [crop.id, crop.site]) }));

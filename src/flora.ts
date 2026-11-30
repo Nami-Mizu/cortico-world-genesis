@@ -5,6 +5,7 @@
  * 时间推进、存盘、事件推送都在 game.ts / world.ts 里，方便直接拿函数做断言。
  */
 import { hashSeed, makeRng } from './rng.ts';
+import { ALGAE_FIXER_SPECIES } from './units.ts';
 
 export type SpeciesId =
   | 'cyanobacteria'
@@ -64,7 +65,7 @@ export const RESOURCE_LABELS: Record<ResourceId, string> = {
   deuterium: '氘氚燃料',
 };
 
-/** 不在 `ResourceId` 里、但会进背包或容器的东西（补给、内仓键）。 */
+/** 不在 `ResourceId` 里、但会进背包或容器的东西（补给、工业中间品、内仓键）。 */
 export const EXTRA_RESOURCE_LABELS: Record<string, string> = {
   charcoal: '活性炭',
   water: '原水',
@@ -72,6 +73,11 @@ export const EXTRA_RESOURCE_LABELS: Record<string, string> = {
   oxygen: '氧气',
   o2_bottle: '氧气瓶',
   cylinder: '钢瓶',
+  ethylene_gas: '乙烯气',
+  ethylene_liquid: '液态乙烯',
+  substrate: '底物',
+  hdpe: '高密度聚乙烯',
+  chemical_waste: '化学杂质',
 };
 
 /** 资源 id 的中文名：作物资源查 `RESOURCE_LABELS`，补给与中间品查 `EXTRA_RESOURCE_LABELS`，都没有就回 id。 */
@@ -392,8 +398,41 @@ export const ASH_NUTRIENTS_PER_KG: NutrientStock = { n: 0, p: 0.0013, k: 0.0026,
 /** 1 kg 生物质堆肥能补回多少养分——同样不含氮。 */
 export const COMPOST_NUTRIENTS_PER_KG: NutrientStock = { n: 0, p: 0.000055, k: 0.00011, trace: 0.000027 };
 
-/** 一群蓝藻（活着）每小时给附近的陆地站点固定多少氮。氮只能靠它回来。 */
-export const N_FIXATION_PER_COLONY_HOUR = 0.00006;
+/**
+ * 基准固氮速率（蓝藻）：每 1 kg 活着的湿重、每小时固定多少氮（4.9.0 起按重量算）。
+ *
+ * 以前是「每群 0.00006/时」——不论那丛长到 0.05 kg 还是 1.5 kg 都一样，
+ * 于是低肥力的地上种一小丛蓝藻几乎没用。改成按重量计，数量与长势都直接变成固氮量：
+ * 一丛长满（约 1.4 kg）约 0.00028 氮/时，够养活同格一株需氮 0.4 的作物；
+ * 十丛长满就是 0.0028/时，能把一格贫地的氮顶到上限。
+ */
+export const N_FIXATION_PER_KG_HOUR = 0.0002;
+
+/**
+ * 每种藻的固氮速率：每 1 kg 活着的湿重、每小时固定多少氮（4.11.0 起三种藻都固氮）。
+ *
+ * 以前只有蓝藻能固氮，于是冰藻能活的冷星球（−20…10℃）根本没有生物固氮这条路，
+ * 只能靠罐装液氨和复合肥。现在按物种分速率：蓝藻最快，硅藻一半，冰藻三成。
+ */
+export const N_FIXATION_PER_KG_HOUR_BY_SPECIES: Partial<Record<SpeciesId, number>> = {
+  cyanobacteria: N_FIXATION_PER_KG_HOUR,
+  diatom: N_FIXATION_PER_KG_HOUR / 2,
+  ice_alga: N_FIXATION_PER_KG_HOUR * 0.3,
+};
+
+/** 会固氮的物种（面板、文档、测试都从这里取，别各写一份名单）。 */
+export const N_FIXATION_SPECIES: SpeciesId[] = [...ALGAE_FIXER_SPECIES];
+
+/** 这个物种每 kg 湿重每母星时固定多少氮；不会固氮的返回 0。 */
+export function nFixationRate(species: SpeciesId): number {
+  return N_FIXATION_PER_KG_HOUR_BY_SPECIES[species] ?? 0;
+}
+
+/** 这个物种的藻肥相对蓝藻的效力（氮、钾按它折算）。 */
+export function algaeFertilizerScale(species: SpeciesId): number {
+  const rate = nFixationRate(species);
+  return rate <= 0 ? 0 : rate / N_FIXATION_PER_KG_HOUR;
+}
 
 /**
  * 生长期每小时抽走的养分系数：某维 = `NUTRIENT_NEEDS[species][dim] × 这个数 × 生长因子`。
@@ -527,6 +566,13 @@ export interface GrowthEvent {
 
 /** 每株/每群的最小接种量（微生物）或种子重（大型，忽略不计）。 */
 export const COLONY_INOCULUM_KG = 0.05;
+
+/**
+ * 藻群长到理论存量的多少就算「能收了」。
+ * 逻辑斯蒂曲线只会无限接近上限、永远到不了 100%，所以不能拿 progress >= 1 当成熟条件——
+ * 否则会出现「停在 98% 收不了」。到了这个比例就算成熟，之后还会继续慢慢长，收一茬再长。
+ */
+export const COLONY_RIPE_FRACTION = 0.9;
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
@@ -756,6 +802,11 @@ export function advancePlant(plant: PlantRecord, climate: ClimateSample, hours: 
     }
     next.biomassKg = round4(clamp(bio, COLONY_INOCULUM_KG, cap));
     next.progress = next.biomassKg / Math.max(1e-6, cap);
+    // 藻群没有「结实」这一步：长到九成就算能收，收完继续长（逻辑斯蒂曲线永远到不了 100%）。
+    next.stage = next.progress >= COLONY_RIPE_FRACTION ? 'ripe' : 'vegetative';
+    if (next.stage === 'ripe' && plant.stage !== 'ripe') {
+      events.push({ type: 'ripe', text: `${spec.name}这一群长到九成了，可以收——收完它还会接着长。` });
+    }
   } else {
     const delta = (hours / spec.cycleHomeHours) * plant.genes.growthRate * factor;
     const progress = clamp(next.progress + delta, 0, 1);
@@ -784,7 +835,13 @@ export interface HarvestResult {
   text: string;
 }
 
-/** 收获：大型植物一次收完（株就没了），微生物收走 60% 的存量（保留接种量）。 */
+/**
+ * 收获：大型植物一次收完（株就没了），微生物收走超出接种量部分的 50%
+ * （4.8.3 起；逻辑斯蒂曲线下收一半，留一半继续长，比六成更稳）。
+ */
+export const COLONY_HARVEST_FRACTION = 0.5;
+
+/** 收获：大型植物一次收完（株就没了），微生物收走超出接种量部分的 50%。 */
 export function harvestPlant(plant: PlantRecord, fertility: number, feed = 1): HarvestResult {
   const spec = SPECIES[plant.species];
   if (plant.health <= 0) {
@@ -792,10 +849,14 @@ export function harvestPlant(plant: PlantRecord, fertility: number, feed = 1): H
   }
   if (plant.kind === 'colony') {
     const harvestable = Math.max(0, plant.biomassKg - COLONY_INOCULUM_KG);
-    const taken = round2(harvestable * 0.6);
+    const taken = round2(harvestable * COLONY_HARVEST_FRACTION);
+    if (taken <= 0) {
+      return { plant, biomassKg: 0, resource: spec.resource, resourceKg: 0, text: `${spec.name}这一群还太小，收了也只剩接种量。再让它长一会儿。` };
+    }
     const max = spec.yieldKg * plant.genes.yield;
     const next: PlantRecord = { ...plant, biomassKg: round2(plant.biomassKg - taken), harvests: plant.harvests + 1 };
     next.progress = next.biomassKg / Math.max(1e-6, max);
+    next.stage = next.progress >= COLONY_RIPE_FRACTION ? 'ripe' : 'vegetative';
     return {
       plant: next,
       biomassKg: taken,
