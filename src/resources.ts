@@ -26,6 +26,8 @@ export const GASES: ReadonlySet<string> = new Set([
   'ammonia_gas',
   'methane_gas',
   'ethylene_gas',
+  'hydrogen_gas',
+  'nitrogen_gas',
   'carbon_dioxide',
 ]);
 

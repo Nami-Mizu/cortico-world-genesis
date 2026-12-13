@@ -36,6 +36,8 @@ export type ResourceId =
   | 'ammonia_liquid'
   | 'methane_gas'
   | 'methane_liquid'
+  | 'hydrogen_gas'
+  | 'nitrogen_gas'
   | 'canned_ammonia'
   | 'fertilizer'
   | 'ash'
@@ -59,6 +61,8 @@ export const RESOURCE_LABELS: Record<ResourceId, string> = {
   ammonia_liquid: '液氨',
   methane_gas: '甲烷气',
   methane_liquid: '液态甲烷',
+  hydrogen_gas: '氢气',
+  nitrogen_gas: '氮气',
   canned_ammonia: '罐装液氨',
   fertilizer: '复合肥',
   ash: '草木灰',
@@ -840,6 +844,12 @@ export interface HarvestResult {
  * （4.8.3 起；逻辑斯蒂曲线下收一半，留一半继续长，比六成更稳）。
  */
 export const COLONY_HARVEST_FRACTION = 0.5;
+
+/**
+ * 有多少作物熟了没收，每隔这么多母星时就再提醒一遍。
+ * 成熟那一刻已经有一次性事件；这里管「模型当时没空、后来忘了」的情况。
+ */
+export const RIPE_REMIND_HOME_HOURS = 6;
 
 /** 收获：大型植物一次收完（株就没了），微生物收走超出接种量部分的 50%。 */
 export function harvestPlant(plant: PlantRecord, fertility: number, feed = 1): HarvestResult {

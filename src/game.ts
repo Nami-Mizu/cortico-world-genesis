@@ -47,6 +47,8 @@ import {
   SETPOINT_MIN_C,
   EXTRACTOR_KJ_PER_HOUR,
   EXTRACTOR_MIN_O2_FRACTION,
+  EXTRACTOR_MIN_N2_FRACTION,
+  EXTRACTOR_NITROGEN_PER_HOUR,
   BIRTH_HEALTHY_HOME_HOURS,
   CRYO_DEBT_HOME_HOURS,
   CRYO_DEBT_MAX_LAYERS,
@@ -129,6 +131,7 @@ import {
   nFixationRate,
   selfedGenes,
   randomGenes,
+  RIPE_REMIND_HOME_HOURS,
   premiumGenes,
   RESOURCE_LABELS,
   resourceLabel,
@@ -307,8 +310,12 @@ export interface GameState {
   lastCharterWarnDay?: number;
   /** 上一次「着陆舱断供」事件发生在第几母星时（最多每 6 母星时报一条）。 */
   lastLowstockHomeHours?: number;
+  /** 上一次「有作物熟了没收」的提醒时间（母星时）。每隔几小时再报一遍，防止模型忘。 */
+  lastRipeRemindHomeHours?: number;
   /** 着陆舱累计断供了多少母星时：超过宽限期后每 24 小时一层休眠损耗，叫醒时要补料。 */
   cryoShortHours?: number;
+  /** 这一轮断供是从哪个母星时开始的（4.16.2）：持续超过 1 小时才算真断供。 */
+  cryoShortSince?: number;
   /** 员工流失按天结算，避免一次清零。 */
   lastAttritionDay?: number;
   /** 唯一的奇观工程（一次只能建一座）。 */
@@ -355,6 +362,8 @@ export interface GameState {
   /** 野生个体（3.0.0）。 */
   animals?: Animal[];
   lastAnimalHomeHours?: number;
+  /** 上次补充野生动物的时刻（4.16.5）：饿死/被猎光/旧档没刷时，按间隔补到最低保有量。 */
+  lastAnimalSpawnHomeHours?: number;
   /** 每颗行星、每种初级消费者最多一块领地（3.1.0）。 */
   territories?: Territory[];
   /** 交易终端上次自动交易的那一天（母星日序号），保证一天只跑一次。 */
@@ -425,6 +434,17 @@ export interface GameState {
   birthHours?: number;
   /** 上次结算人手的时刻（母星时）。 */
   lastLaborHomeHours?: number;
+  /**
+   * 模型自己的工作笔记：操作要点、踩过的坑、下次要注意的事。
+   * 带 `at`（写下时的星历），最多 `NOTEBOOK_LIMIT` 条，新的挤掉旧的。
+   */
+  notebook?: NotebookEntry[];
+}
+
+/** 一条工作笔记：内容 + 写下时的星历时间。 */
+export interface NotebookEntry {
+  at: string;
+  text: string;
 }
 
 export interface Upgrades {
@@ -638,6 +658,8 @@ export interface CarryOver {
   seedBags: SeedBag[];
   people: number;
   samples: number;
+  /** 上一局的工作笔记（跨再创世带走）。 */
+  notebook?: NotebookEntry[];
 }
 
 export interface StartOptions {
@@ -828,6 +850,7 @@ export function startGame(system: StarSystem, opts: StartOptions, nowMs: number)
     lastIceHomeHours: 0,
     animals: seedAnimals(system, { animals: [] }, homePlanetIndex, opts.seed),
     lastAnimalHomeHours: 0,
+    lastAnimalSpawnHomeHours: 0,
     territories: [],
     lastAutoTradeDay: -1,
     lastArmsHomeHours: 0,
@@ -897,6 +920,7 @@ function applyCarry(state: GameState, carry: CarryOver): GameState {
     sleepers: carry.people,
     awakened: false,
     birthHours: 0,
+    ...(carry.notebook && carry.notebook.length > 0 ? { notebook: carry.notebook } : {}),
   };
 }
 
@@ -935,9 +959,80 @@ export function nameBody(
   };
 }
 
+/** 站点备忘最多留几条（新的挤掉旧的）。 */
+export const SITE_NOTE_LIMIT = 20;
+
+/** 站点改名：只改显示名，`key` 不动；传空串等于清掉名字。 */
+export function renameSite(state: GameState, siteKey: string, name: string): { state: GameState; name: string } {
+  if (!state.sites.some((s) => s.key === siteKey)) throw new Error(`没有这个站点：${siteKey}`);
+  const t = name.trim();
+  if (t.length > 24) throw new Error('站点名字最多 24 个字。');
+  return {
+    state: { ...state, sites: state.sites.map((s) => (s.key === siteKey ? { ...s, name: t || undefined } : s)) },
+    name: t,
+  };
+}
+
+/** 给站点追加一条备忘（带写下的星历时间），最多 `SITE_NOTE_LIMIT` 条。 */
+export function noteSite(
+  state: GameState,
+  siteKey: string,
+  text: string,
+  at: string,
+): { state: GameState; count: number } {
+  if (state.transit) throw new Error('移动途中不能记站点备忘。');
+  if (!state.sites.some((s) => s.key === siteKey)) throw new Error(`没有这个站点：${siteKey}`);
+  const clean = text.trim();
+  if (!clean) throw new Error('备忘不能是空的。');
+  if (clean.length > 200) throw new Error('一条备忘最多 200 个字。');
+  const notes = [...(state.sites.find((s) => s.key === siteKey)?.notes ?? []), { at, text: clean }].slice(-SITE_NOTE_LIMIT);
+  return {
+    state: { ...state, sites: state.sites.map((s) => (s.key === siteKey ? { ...s, notes } : s)) },
+    count: notes.length,
+  };
+}
+
+/** 清空站点的备忘。 */
+export function clearSiteNotes(state: GameState, siteKey: string): GameState {
+  if (!state.sites.some((s) => s.key === siteKey)) throw new Error(`没有这个站点：${siteKey}`);
+  return { ...state, sites: state.sites.map((s) => (s.key === siteKey ? { ...s, notes: undefined } : s)) };
+}
+
 /** 移动途中不能看环境。 */
-export function canLook(state: GameState): boolean {
-  return state.transit === null;
+export function canLook(state: GameState): boolean {  return state.transit === null;
+}
+
+/** 工作笔记最多留几条（新的挤掉旧的）。 */
+export const NOTEBOOK_LIMIT = 40;
+/** 一条笔记最多几个字。 */
+export const NOTEBOOK_TEXT_LIMIT = 300;
+
+/** 往工作笔记里追加一条；返回新的 state 与现有条数。 */
+export function addNotebookEntry(
+  state: GameState,
+  text: string,
+  at: string,
+): { state: GameState; count: number } {
+  const clean = text.trim();
+  if (!clean) throw new Error('笔记不能是空的：写点具体的，比如「夜里的维护费要在天亮前留够」。');
+  if (clean.length > NOTEBOOK_TEXT_LIMIT) throw new Error(`一条笔记最多 ${NOTEBOOK_TEXT_LIMIT} 个字。`);
+  const notebook = [...(state.notebook ?? []), { at, text: clean }].slice(-NOTEBOOK_LIMIT);
+  return { state: { ...state, notebook }, count: notebook.length };
+}
+
+/** 清空工作笔记。 */
+export function clearNotebook(state: GameState): GameState {
+  return { ...state, notebook: undefined };
+}
+
+/** 工作笔记的文本：最近的在前，方便模型一眼看到上次踩的坑。 */
+export function notebookText(state: GameState): string {
+  const entries = [...(state.notebook ?? [])].reverse();
+  if (entries.length === 0) {
+    return '工作笔记还是空的。记一条试试：genesis_notebook { text: "……" }。';
+  }
+  const lines = entries.map((e, i) => `${i + 1}. [${e.at}] ${e.text}`);
+  return `工作笔记（${entries.length}/${NOTEBOOK_LIMIT} 条，最近的在前）：\n${lines.join('\n')}`;
 }
 
 export function describeLocation(state: GameState, loc: Location): string {
@@ -1007,6 +1102,7 @@ export function tick(system: StarSystem, state: GameState, nowMs: number): { sta
     plants: grazed.plants,
     stores: grazed.stores,
     lastAnimalHomeHours: grazedAt,
+    ...(grazed.spawnHomeHours !== undefined ? { lastAnimalSpawnHomeHours: grazed.spawnHomeHours } : {}),
   };
   const lived = advanceLife(system, grazedState, nowMs);
   const labored = advanceLabor(system, lived.state, nowMs);
@@ -1471,7 +1567,10 @@ export function advanceMiners(system: StarSystem, state: GameState, nowMs: numbe
   if (!Number.isFinite(nowHome)) return state;
   // 采矿有自己的锚点：settlePower 抢先一步把 lastSettledHomeHours 推到了 now，
   // 采矿再读它就只能算出 0 小时——4.13.2 之前采矿机因此永远不产矿。
-  const last = state.lastMinerHomeHours ?? nowHome;
+  // 4.14.1：旧档里没有这个字段，先把它落成 now，下一次 tick 才有「上次采矿是什么时候」；
+  // 之前用 `?? nowHome` 会让每 tick 都算出 0 小时，锚点永远写不进去，采矿机就永远不动。
+  const last = state.lastMinerHomeHours;
+  if (last === undefined || !Number.isFinite(last)) return { ...state, lastMinerHomeHours: nowHome };
   const hours = nowHome - last;
   if (hours <= 0) return state;
   let gained = 0;
@@ -1989,7 +2088,8 @@ export function pipeStatusText(system: StarSystem, state: GameState, from: Struc
   }
   if (!PIPE_SOURCE_KINDS.includes(from.kind)) return `${from.id}（${label}）没有出口管。`;
   if (from.kind === 'atmo_extractor' && (from.extractGas ?? 'oxygen') !== 'oxygen') {
-    return `${from.id}（${label}，抽${from.extractGas === 'ammonia' ? '氨' : '甲烷'}）不用接管路：产出进母舰货舱。`;
+    const drawn = from.extractGas ?? 'oxygen';
+    return `${from.id}（${label}，抽${EXTRACT_GAS_LABELS[drawn] ?? drawn}）不用接管路：产出进母舰货舱或同站点仓库。`;
   }
   if (!from.pipesOut) {
     return `${from.id}（${label}）还没接出口管——${pipeRuleText(from)}用 genesis_pipe 接上。`;
@@ -2291,6 +2391,7 @@ export function clampTimeAnchors(state: GameState, nowHome: number): { state: Ga
   const keys = [
     'lastCharterHomeHours',
     'lastLowstockHomeHours',
+    'lastRipeRemindHomeHours',
     'lastSettledHomeHours',
     'lastMinerHomeHours',
     'lastFloraHomeHours',
@@ -2300,11 +2401,13 @@ export function clampTimeAnchors(state: GameState, nowHome: number): { state: Ga
     'lastChemicalHomeHours',
     'lastIceHomeHours',
     'lastAnimalHomeHours',
+    'lastAnimalSpawnHomeHours',
     'lastArmsHomeHours',
     'lastLifeHomeHours',
     'lastGridHomeHours',
     'lastSpectrometerHomeHours',
     'lastLaborHomeHours',
+    'cryoShortSince',
   ] as const;
   const clamped: string[] = [];
   let next = state;
@@ -2522,6 +2625,9 @@ export const WAREHOUSE_FLUID_CAP: Readonly<Record<string, number>> = {
   methane_gas: 60,
   ethylene_gas: 60,
   carbon_dioxide: 60,
+  // 4.15.0：合成氨链的两种原料/中间品。
+  hydrogen_gas: 60,
+  nitrogen_gas: 60,
 };
 
 /** 动力泵：跨站点搬液体/气体（一进一出，两根管子，管长与设备管路同为 5 km）。 */
@@ -3080,6 +3186,8 @@ export const FIRE_FUEL_KJ: Record<string, number> = {
   methane_liquid: 50_000,
   ammonia_gas: 18_000,
   ammonia_liquid: 18_000,
+  // 4.15.0：氢能烧，但热值刻意只给电解成本的一半——给满就是「电 → 氢 → 电」的零损耗电池。
+  hydrogen_gas: 30_000,
 };
 
 export const CONVERTER_COST_KJ = 45_000;
@@ -3180,10 +3288,53 @@ export const CHEMICAL_RECIPES: readonly ChemicalRecipe[] = [
       { bay: 'dryOut', resource: 'chemical_waste', kg: 0.5 },
     ],
   },
+  {
+    id: 'electrolysis',
+    label: '电解水',
+    // 用户定案（4.15.0）：现实里电解 9 kg 水很费电，所以一批 60,000 kJ。
+    hours: 2,
+    energyKj: 60_000,
+    inputs: [{ bay: 'wetIn', resource: 'water', kg: 9 }],
+    outputs: [
+      { bay: 'wetOut', resource: 'hydrogen_gas', kg: 1 },
+      { bay: 'wetOut', resource: 'oxygen', kg: 8 },
+    ],
+  },
+  {
+    id: 'ammonia',
+    label: '合成氨',
+    // 哈伯法：1 kg 氢 + 5 kg 氮 → 6 kg 氨，质量守恒。
+    hours: 4,
+    energyKj: 4_000,
+    inputs: [
+      { bay: 'wetIn', resource: 'hydrogen_gas', kg: 1 },
+      { bay: 'wetIn', resource: 'nitrogen_gas', kg: 5 },
+    ],
+    outputs: [{ bay: 'wetOut', resource: 'ammonia_gas', kg: 6 }],
+  },
 ];
+
+/** 大气提取器能抽的非氧气体（4.15.0 加氮）：抽气选项 → 显示名。 */
+export const EXTRACT_GAS_LABELS: Record<string, string> = {
+  ammonia: '氨',
+  methane: '甲烷',
+  nitrogen: '氮',
+};
+
+/**
+ * 大气提取器的配方表：能抽哪几种、每小时产多少、大气里至少要有多浓。
+ * 抽氧那一路在生命维持链里（要走管路），这里只管「进仓库/货舱」的那几种。
+ */
+export const EXTRACT_GAS_SPECS: Record<string, { name: string; resource: string; perHour: number; min: number }> = {
+  ammonia: { name: '氨', resource: 'ammonia_gas', perHour: 1, min: 0.005 },
+  methane: { name: '甲烷', resource: 'methane_gas', perHour: 1, min: 0.005 },
+  nitrogen: { name: '氮', resource: 'nitrogen_gas', perHour: EXTRACTOR_NITROGEN_PER_HOUR, min: EXTRACTOR_MIN_N2_FRACTION },
+};
 
 /** 罐装液氨：一个站点 +0.1 氮；用掉后返还 90% 的钢瓶（向下取整，所以一次用 10 罐返 9 罐）。 */
 export const CANNED_AMMONIA_N = 0.1;
+/** 一罐装多少 kg 液氨（4.15.0 起是 2 kg：合成氨让氮肥不再稀缺，配比得跟着调）。 */
+export const CANNED_AMMONIA_PER_CAN_KG = 2;
 export const CANNED_RETURN_FRACTION = 0.9;
 // 冰盖：站点自带一口 100 L 的冰窖，靠融雪慢慢攒水；水同时给作物当湿润度。
 export const ICE_CELLAR_L = 100;
@@ -6404,7 +6555,41 @@ export function advanceFlora(system: StarSystem, state: GameState, nowMs: number
     }
     return changed ? { ...site, nutrients: stock } : site;
   });
-  return { state: { ...state, plants, sites: drawnSites, lastFloraHomeHours: nowHours }, events };
+  // 熟了没收的作物每隔 RIPE_REMIND_HOME_HOURS 再提醒一遍：成熟那一刻只有一条一次性事件，
+  // 模型当时正忙别的就会漏掉，地里便一直挂着熟透的作物（还会招野生动物来啃）。
+  const ripeBySite: Array<{ siteKey: string; count: number; species: string[] }> = [];
+  let ripeTotal = 0;
+  for (const [siteKey, list] of Object.entries(plants)) {
+    const ripe = list.filter((p) => p.stage === 'ripe' && p.health > 0);
+    if (ripe.length === 0) continue;
+    const tally = new Map<string, number>();
+    for (const plant of ripe) tally.set(plant.species, (tally.get(plant.species) ?? 0) + 1);
+    ripeBySite.push({
+      siteKey,
+      count: ripe.length,
+      species: [...tally.entries()].map(([species, n]) => `${SPECIES[species as SpeciesId].name}×${n}`),
+    });
+    ripeTotal += ripe.length;
+  }
+  let reminded = state.lastRipeRemindHomeHours;
+  if (ripeTotal > 0) {
+    // 第一次见到「有熟的」只落锚点：成熟那一刻的一次性事件已经报过了，不重复。
+    if (reminded === undefined) reminded = nowHours;
+    else if (nowHours - reminded >= RIPE_REMIND_HOME_HOURS) {
+      const where = ripeBySite.slice(0, 4).map((row) => `${row.siteKey} ${row.species.join('、')}`).join('；');
+      const more = ripeBySite.length > 4 ? `；另有 ${ripeBySite.length - 4} 个站点` : '';
+      events.push({
+        type: 'genesis.ripe',
+        text: `还有 ${ripeTotal} 株熟了没收：${where}${more}。用 genesis_harvest 收掉——野兔也在等熟透的。`,
+      });
+      reminded = nowHours;
+    }
+  }
+  const baseState: GameState = { ...state, plants, sites: drawnSites, lastFloraHomeHours: nowHours };
+  return {
+    state: reminded === undefined ? baseState : { ...baseState, lastRipeRemindHomeHours: reminded },
+    events,
+  };
 }
 
 // ── 生命维持 ────────────────────────────────────────────
@@ -6800,10 +6985,19 @@ export function advanceLife(system: StarSystem, state: GameState, nowMs: number)
         produced = true;
       }
       // 2) 液氨 + 钢瓶 → 罐装液氨：一个钢瓶一罐，每小时最多 2 罐。
+      // 4.15.0 起一罐要 2 kg 液氨：合成氨把「水 + 空气 + 电」变成氮肥之后，
+      // 1 kg 一罐会让氮肥立刻过剩，所以把每罐的料翻倍（0.1 氮/罐不变）。
       const liquid = have(own, 'ammonia_liquid') + haveInWarehouses(s.siteKey, 'ammonia_liquid') + have(yard, 'ammonia_liquid');
-      const cans = Math.max(0, Math.min(Math.floor(liquid), Math.floor(cylinders), Math.floor(SEALER_CANS_PER_HOUR * delta)));
+      const cans = Math.max(
+        0,
+        Math.min(
+          Math.floor(liquid / CANNED_AMMONIA_PER_CAN_KG + 1e-9),
+          Math.floor(cylinders),
+          Math.floor(SEALER_CANS_PER_HOUR * delta + 1e-9),
+        ),
+      );
       if (cans > 0) {
-        take('ammonia_liquid', cans);
+        take('ammonia_liquid', cans * CANNED_AMMONIA_PER_CAN_KG);
         own.canned_ammonia = Math.round(have(own, 'canned_ammonia') + cans);
         cylinders -= cans;
         cansMade += cans;
@@ -7101,14 +7295,25 @@ function finishLife(
     next = { ...next, stores: { ...next.stores, [SHIP_POD_ID]: pod } };
     const short =
       gotFood + 1e-6 < demand.food || gotWater + 1e-6 < demand.water || gotO2 + 1e-6 < demand.oxygen;
+    // 4.16.2：断供要「持续」才算。tick 是 1 母星时一步，取整会让某一小时刚好差一点、
+    // 下一小时又被补上——这种一次性短缺不该弹预警，也不该记休眠损耗。
+    const shortSince = short ? (next.cryoShortSince ?? nowHours) : undefined;
+    const persistedShort = short && shortSince !== undefined && nowHours - shortSince >= 1 - 1e-9;
+    next = shortSince === undefined
+      ? (() => {
+          const cleaned = { ...next };
+          delete cleaned.cryoShortSince;
+          return cleaned;
+        })()
+      : { ...next, cryoShortSince: shortSince };
     // 断供要留下账：攒够宽限期后，每 24 小时一层「休眠损耗」，叫醒时按层补料。
-    // 只在真的给不齐时累加；补给充足时不回血，欠下的照旧（这是损伤，不是计时）。
-    if (short) {
+    // 只在真的给不齐、且持续超过 1 母星时时累加；补给充足时不回血，欠下的照旧（这是损伤，不是计时）。
+    if (persistedShort) {
       next = { ...next, cryoShortHours: round3((next.cryoShortHours ?? 0) + dormantHours) };
     }
     const lastLowstock = next.lastLowstockHomeHours;
     const lowstockDue = lastLowstock === undefined || nowHours - lastLowstock >= 6 - 1e-9;
-    if (short && lowstockDue) {
+    if (persistedShort && lowstockDue) {
       next = { ...next, lastLowstockHomeHours: nowHours };
       const layers = cryoDebtLayers(next);
       const debt = layers > 0 ? `，已经攒下 ${layers} 层休眠损耗（叫醒时每人要补 ${CRYO_REVIVE_PER_LAYER.food} kg 粮、${CRYO_REVIVE_PER_LAYER.water} L 水、${oxygenLiters(CRYO_REVIVE_PER_LAYER.oxygen)} L 氧）` : '';
@@ -7403,7 +7608,7 @@ export function habitatInteriorC(
   nowMs: number,
 ): number {
   const site = state.sites.find((s) => s.key === habitat.siteKey);
-  const planet = site ? system.planets[site.planetIndex] : undefined;
+  const planet = site ? system.planets[site.planetIndex - 1] : undefined;
   if (!site || !planet || planet.surface.kind !== 'terrestrial') return 18;
   const ambient = climateAt(
     planet.surface,
@@ -7428,7 +7633,7 @@ export function structureInteriorC(
 ): number | null {
   const site = state.sites.find((s) => s.key === structure.siteKey);
   if (!site) return null;
-  const planet = system.planets[structure.planetIndex];
+  const planet = system.planets[structure.planetIndex - 1];
   if (!planet || planet.surface.kind !== 'terrestrial') return null;
   const ambient = climateAt(
     planet.surface,
@@ -7652,10 +7857,12 @@ export function repairGameRaw(raw: unknown): unknown {
     ['lastChemicalHomeHours', 0],
     ['lastIceHomeHours', 0],
     ['lastAnimalHomeHours', 0],
+    ['lastAnimalSpawnHomeHours', 0],
     ['lastCharterHomeHours', 0],
     ['lastPayrollDay', -1],
     ['lastCharterWarnDay', -1],
     ['lastLowstockHomeHours', -1],
+    ['lastRipeRemindHomeHours', 0],
     ['cryoShortHours', 0],
     ['lastAttritionDay', -1],
   ];
@@ -7874,7 +8081,7 @@ export function deserializeGame(system: StarSystem, raw: unknown): GameState {
   if (speed !== undefined && (typeof speed !== 'number' || !Number.isInteger(speed) || speed < MIN_SPEED || speed > MAX_SPEED)) {
     throw new Error('game.json 的时间倍速不合法：' + String(speed) + '。');
   }
-  for (const key of ['reputation', 'compute', 'rentedCompute', 'rentCreditsToday', 'rentCreditsTotal', 'rentDay', 'staff', 'visitorsYesterday', 'lastCharterHomeHours', 'lastPayrollDay', 'lastCharterWarnDay', 'lastAttritionDay', 'lastAnimalHomeHours', 'lastLowstockHomeHours', 'cryoShortHours'] as const) {
+  for (const key of ['reputation', 'compute', 'rentedCompute', 'rentCreditsToday', 'rentCreditsTotal', 'rentDay', 'staff', 'visitorsYesterday', 'lastCharterHomeHours', 'lastPayrollDay', 'lastCharterWarnDay', 'lastAttritionDay', 'lastAnimalHomeHours', 'lastAnimalSpawnHomeHours', 'lastLowstockHomeHours', 'lastRipeRemindHomeHours', 'cryoShortHours', 'cryoShortSince'] as const) {
     const value = (g as Record<string, unknown>)[key];
     if (value !== undefined && (typeof value !== 'number' || !Number.isFinite(value))) {
       throw new Error('game.json 的 ' + key + ' 不合法：' + String(value) + '。');
@@ -8504,7 +8711,7 @@ export function advanceIndustry(system: StarSystem, state: GameState, nowMs: num
     if (fallbackChanged) writeStore(fallback.key, fallback.store);
   }
 
-  // 4) 大气提取器抽氨 / 甲烷（抽氧那一路在生命维持链里，保持原样）
+  // 4) 大气提取器抽氨 / 甲烷 / 氮（抽氧那一路在生命维持链里，保持原样）
   for (const extractor of next.structures.filter((s) => s.kind === 'atmo_extractor')) {
     const gas = extractor.extractGas;
     if (!gas || gas === 'oxygen') continue;
@@ -8512,29 +8719,30 @@ export function advanceIndustry(system: StarSystem, state: GameState, nowMs: num
     const site = next.sites.find((s) => s.key === extractor.siteKey);
     if (!site) continue;
     const reading = atmosphereReadingOf(system, site.planetIndex);
-    const name = gas === 'ammonia' ? '氨' : gas === 'methane' ? '甲烷' : gas;
-    if (gasFractionOf(reading, name) < 0.005) continue;
-    const resource = gas === 'ammonia' ? 'ammonia_gas' : 'methane_gas';
+    const spec = EXTRACT_GAS_SPECS[gas];
+    if (!spec) continue;
+    if (gasFractionOf(reading, spec.name) < spec.min) continue;
+    const want = spec.perHour * hours;
     // 4.13.0 起气体不进露天堆场：母舰上的提取器进母舰货舱，行星上的进同站点仓库；
     // 没有容器就抽不出来（散进大气），和藻类产氧一个口径。
     if (extractor.siteKey.startsWith(CARRIER_KEY_PREFIX)) {
       const { key, store } = industryStoreOf(next, extractor);
-      const room = Math.max(0, storeCapacityKg(extractor, resource) - (store[resource] ?? 0));
-      const put = Math.min(hours, room);
+      const room = Math.max(0, storeCapacityKg(extractor, spec.resource) - (store[spec.resource] ?? 0));
+      const put = Math.min(want, room);
       if (put > 0) {
-        store[resource] = round3((store[resource] ?? 0) + put);
+        store[spec.resource] = round3((store[spec.resource] ?? 0) + put);
         writeStore(key, store);
       }
       continue;
     }
-    let left = hours;
+    let left = want;
     for (const wh of next.structures.filter((s) => s.kind === 'warehouse' && s.siteKey === extractor.siteKey)) {
       if (left <= 1e-9) break;
       const store = { ...(next.stores[wh.id] ?? {}) };
-      const room = Math.max(0, storeCapacityKg(wh, resource) - (store[resource] ?? 0));
+      const room = Math.max(0, storeCapacityKg(wh, spec.resource) - (store[spec.resource] ?? 0));
       const put = Math.min(room, left);
       if (put <= 0) continue;
-      store[resource] = round3((store[resource] ?? 0) + put);
+      store[spec.resource] = round3((store[spec.resource] ?? 0) + put);
       next = { ...next, stores: { ...next.stores, [wh.id]: store } };
       left = round3(left - put);
     }
@@ -8688,7 +8896,8 @@ export function advanceChemicalRooms(
   for (const room of next.structures.filter((s) => s.kind === 'chemical_room')) {
     if (!structurePowered(next, room)) continue;
     for (const recipe of CHEMICAL_RECIPES) {
-      let batches = Math.min(Math.floor(hours / recipe.hours), Math.floor(energyKj / recipe.energyKj));
+      // +1e-9：`nowPlanetHours` 是浮点，整点常算成 3.9999999999，直接 floor 会少做一批。
+      let batches = Math.min(Math.floor(hours / recipe.hours + 1e-9), Math.floor(energyKj / recipe.energyKj + 1e-9));
       if (batches <= 0) continue;
       for (const out of recipe.outputs) {
         batches = Math.min(batches, Math.floor(bayRoom(room.id, out.bay) / out.kg));

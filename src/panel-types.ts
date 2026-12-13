@@ -127,6 +127,10 @@ export interface GenesisPanelFlora {
   shopLevel: number;
   sites: {
     key: string;
+    /** 玩家给站点起的名字（≤24 字）；没起就是 undefined。 */
+    name?: string;
+    /** 最近几条站点备忘（面板只显示最后 3 条）。 */
+    notes?: { at: string; text: string }[];
     kind: string;
     plants: number;
     ripe: number;
@@ -244,6 +248,8 @@ export interface GenesisPanelState {
   loadError?: string | null;
   /** 最近发生的事（面板吐司用，最多 8 条）。 */
   recentEvents?: Array<{ id: number; text: string }>;
+  /** 工作笔记（最近 5 条，最近的在后）。 */
+  notebook?: Array<{ at: string; text: string }>;
   locked: boolean;
   card: string | null;
   planets: GenesisPlanetRow[];

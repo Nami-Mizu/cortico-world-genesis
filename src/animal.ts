@@ -62,6 +62,14 @@ export interface Animal {
 
 /** 每颗行星的个体上限。 */
 export const ANIMAL_CAP_PER_PLANET = 40;
+/**
+ * 每颗「有人活动」的行星至少保留这么多只动物。
+ * 4.16.5 之前只有开局/到新行星时撒一次，饿死或旧档没刷就永远空着——地里再也见不到野生动物。
+ */
+export const ANIMAL_MIN_PER_PLANET = 10;
+/** 补货判定的间隔：每 12–30 母星时掷一次（按小时段取哈希，同一段时间里结果稳定）。 */
+export const ANIMAL_RESPAWN_MIN_HOURS = 12;
+export const ANIMAL_RESPAWN_MAX_HOURS = 30;
 /** 一只动物最多吃「到 80% 停下」——熟了不摘就会被盯上。 */
 export const ANIMAL_BITE_FLOOR = 0.8;
 /** 吃饱后每 96 母星时生一只。 */
@@ -201,6 +209,83 @@ export function seedAnimals(system: StarSystem, state: { animals?: Animal[] }, p
   return [...existing, ...added];
 }
 
+/** 在给定地表上按哈希找一格符合该物种群系的陆地；找不到返回 null。 */
+function pickSpawnCell(
+  surface: { biome: BiomeId[][]; elevationM: number[][] },
+  species: AnimalSpecies,
+  key: string,
+  probes: number,
+): { i: number; j: number } | null {
+  const rows = surface.biome.length;
+  const cols = surface.biome[0]?.length ?? 1;
+  for (let probe = 0; probe < probes; probe += 1) {
+    const i = hashSeed(`${key}:i:${probe}`) % rows;
+    const j = hashSeed(`${key}:j:${probe}`) % cols;
+    const biome = surface.biome[i]?.[j];
+    const elevation = surface.elevationM[i]?.[j] ?? -1;
+    if (biome !== undefined && elevation >= 0 && species.biomes.includes(biome)) return { i, j };
+  }
+  return null;
+}
+
+/**
+ * 把「有人活动」的行星补到最低保有量。
+ * 4.16.5 起：动物的存在不再只取决于开局那一次撒种——饿死、被猎光、或旧档根本没刷，都会在这里慢慢补回来。
+ * 时间与地点都是随机的：每 12–30 母星时掷一次（按小时段哈希，同一段内稳定），每次最多补 3 只。
+ */
+export function respawnAnimals(
+  system: StarSystem,
+  state: AnimalWorldState,
+  nowHome: number,
+): { animals: Animal[]; spawned: number; spawnHomeHours?: number } {
+  const animals = [...(state.animals ?? [])];
+  const planets = new Set<number>();
+  if (state.homePlanetIndex) planets.add(state.homePlanetIndex);
+  if (state.location?.planetIndex) planets.add(state.location.planetIndex);
+  for (const animal of animals) planets.add(animal.planetIndex);
+  const last = state.lastAnimalSpawnHomeHours ?? 0;
+  const bucket = Math.floor(nowHome / 6);
+  const wait = ANIMAL_RESPAWN_MIN_HOURS
+    + (hashSeed(`respawn-wait:${bucket}`) % (ANIMAL_RESPAWN_MAX_HOURS - ANIMAL_RESPAWN_MIN_HOURS + 1));
+  if (nowHome - last < wait) return { animals, spawned: 0 };
+  let spawned = 0;
+  for (const planetIndex of planets) {
+    const planet = system.planets[planetIndex - 1];
+    if (!planet || planet.kind !== 'rocky' || planet.surface.kind !== 'terrestrial') continue;
+    const here = animals.filter((animal) => animal.planetIndex === planetIndex);
+    if (here.length >= ANIMAL_MIN_PER_PLANET) continue;
+    const surface = planet.surface;
+    const grazers = here.filter((animal) => animalSpecies(animal.species).kind === 'grazer').length;
+    const spawnable = ANIMAL_SPECIES.filter((species) =>
+      species.kind === 'grazer' &&
+      surface.biome.some((row, i) => row.some((cell, j) => species.biomes.includes(cell) && (surface.elevationM[i]?.[j] ?? -1) >= 0)),
+    );
+    if (spawnable.length === 0) continue;
+    const hunters = ANIMAL_SPECIES.filter((species) => species.kind === 'hunter');
+    const room = Math.min(ANIMAL_MIN_PER_PLANET - here.length, 3);
+    for (let n = 0; n < room; n += 1) {
+      const roll = hashSeed(`respawn:${bucket}:${planetIndex}:${n}`);
+      // 偶尔补一只次级消费者，但只在猎物够多的时候；否则补初级消费者。
+      const wantHunter = grazers + n >= 6 && hunters.length > 0 && roll % 5 === 0;
+      const species = wantHunter ? hunters[roll % hunters.length]! : spawnable[roll % spawnable.length]!;
+      const picked = pickSpawnCell(surface, species, `respawn:${bucket}:${planetIndex}:${n}`, wantHunter ? 400 : 500);
+      if (!picked) continue;
+      const center = cellCenter(picked.i, picked.j);
+      animals.push({
+        id: `s${planetIndex}-${bucket}-${n}-${spawned}`,
+        species: species.id,
+        planetIndex,
+        latDeg: center.latDeg,
+        lonDeg: center.lonDeg,
+        hunger: 6 + (roll % 10),
+        ageHomeHours: 0,
+      });
+      spawned += 1;
+    }
+  }
+  return spawned > 0 ? { animals, spawned, spawnHomeHours: nowHome } : { animals, spawned: 0 };
+}
+
 /** 附近能当「观赏对象」的猫科数量（旅游线用）。 */
 export function viewableCatsNear(
   state: { animals?: Animal[] },
@@ -278,6 +363,8 @@ export interface AnimalTickResult {
   /** 被吃掉的「进度」总量，用来报一句话。 */
   bitten: number;
   events: Array<{ type: string; text: string }>;
+  /** 这一 tick 补过动物的话，记下补货时刻（母星时），给节流用。 */
+  spawnHomeHours?: number;
 }
 
 interface AnimalWorldState {
@@ -288,6 +375,10 @@ interface AnimalWorldState {
   stores?: Record<string, Record<string, number>>;
   territories?: Territory[];
   lastAnimalHomeHours?: number;
+  /** 哪些行星算「有人活动」：母星与当前位置总是算，哪怕已经没有动物。 */
+  homePlanetIndex?: number;
+  location?: { planetIndex: number } | null;
+  lastAnimalSpawnHomeHours?: number;
 }
 
 /** 领地里挑一个点：按年龄分段取哈希，保证同一只动物同一段里方向稳定。 */
@@ -320,11 +411,20 @@ export function advanceAnimals(
 ): AnimalTickResult {
   const since = state.lastAnimalHomeHours ?? nowHome;
   const hours = Math.max(0, Math.min(24, nowHome - since));
-  const animals0 = [...(state.animals ?? [])];
+  // 先补货再结算：死去一批之后，这里会按间隔慢慢把最低保有量补回来（4.16.5）。
+  const respawned = hours > 0 ? respawnAnimals(system, state, nowHome) : { animals: [...(state.animals ?? [])], spawned: 0 };
+  const animals0 = respawned.animals;
   const stores0: Record<string, Record<string, number>> = {};
   for (const [key, value] of Object.entries(state.stores ?? {})) stores0[key] = { ...value };
   if (hours <= 0 || animals0.length === 0) {
-    return { animals: animals0, plants: state.plants, stores: stores0, bitten: 0, events: [] };
+    return {
+      animals: animals0,
+      plants: state.plants,
+      stores: stores0,
+      bitten: 0,
+      events: [],
+      ...(respawned.spawned > 0 ? { spawnHomeHours: nowHome } : {}),
+    };
   }
 
   const troughs = state.structures.filter(
@@ -506,7 +606,20 @@ export function advanceAnimals(
       text: `野外的动物吃了地里的作物：约 ${(bitten * 8).toFixed(1)} kg 的进度被啃掉了（它们只吃熟了没摘的）。`,
     });
   }
-  return { animals: survivors, plants, stores: stores0, bitten, events };
+  if (respawned.spawned > 0) {
+    events.push({
+      type: 'genesis.wildlife',
+      text: `野外又出现了 ${respawned.spawned} 只动物（每颗行星至少保有 ${ANIMAL_MIN_PER_PLANET} 只，饿死或被猎光后会慢慢补回来）。`,
+    });
+  }
+  return {
+    animals: survivors,
+    plants,
+    stores: stores0,
+    bitten,
+    events,
+    ...(respawned.spawned > 0 ? { spawnHomeHours: nowHome } : {}),
+  };
 }
 
 /** 附近（半径 km 内）的动物，给看附近/面板用。 */

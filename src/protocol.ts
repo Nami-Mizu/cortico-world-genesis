@@ -30,7 +30,7 @@ export const PROTOCOL_TASKS: ProtocolTask[] = [
   { id: 'habitat', chapter: 2, title: '建起第一座居所' },
   { id: 'oxygen', chapter: 2, title: '另备 42,000 L 氧气（60 kg，不算着陆舱）' },
   { id: 'water', chapter: 2, title: '另备 100 L 饮用水（不算着陆舱）' },
-  { id: 'sites', chapter: 2, title: '两座站点都种满（各 100 株/群）' },
+  { id: 'sites', chapter: 2, title: '三座站点各种 25 株/群' },
   { id: 'telescope', chapter: 3, title: '把【射电望远镜阵列】修到 lv3' },
   { id: 'sample', chapter: 3, title: '带回一份异星生命样本' },
   { id: 'big_energy', chapter: 3, title: '把能量存到 1,000,000 kJ' },
@@ -50,7 +50,7 @@ function totalOf(state: GameState, resource: string, opts: { excludePod?: boolea
 
 /** 每一条的完成判据；`progress` 是 0…1 的小数，给面板画进度条。 */
 export function protocolStatus(state: GameState): Array<ProtocolTask & { done: boolean; progress: number }> {
-  const fullSites = state.sites.filter((s) => (state.plants[s.key]?.length ?? 0) >= 100).length;
+  const fullSites = state.sites.filter((s) => (state.plants[s.key]?.length ?? 0) >= 25).length;
   const habitats = state.structures.filter((s) => s.kind === 'habitat');
   const awake = habitats.reduce((n, h) => n + (h.awake ?? 0), 0);
   // 口粮按「新鲜当量」算：干粮是压过的口粮，1 kg 干粮 ≈ 1.67 kg 新鲜。
@@ -69,7 +69,7 @@ export function protocolStatus(state: GameState): Array<ProtocolTask & { done: b
     habitat: { done: habitats.length > 0, progress: habitats.length > 0 ? 1 : 0 },
     oxygen: { done: oxygenKg >= 60, progress: Math.min(1, oxygenKg / 60) },
     water: { done: waterL >= 100, progress: Math.min(1, waterL / 100) },
-    sites: { done: fullSites >= 2, progress: Math.min(1, fullSites / 2) },
+    sites: { done: fullSites >= 3, progress: Math.min(1, fullSites / 3) },
     telescope: { done: state.upgrades.telescope >= 3, progress: Math.min(1, state.upgrades.telescope / 3) },
     sample: { done: (state.samples ?? 0) >= 1, progress: Math.min(1, state.samples ?? 0) },
     big_energy: { done: state.energyKj >= 1_000_000, progress: Math.min(1, state.energyKj / 1_000_000) },

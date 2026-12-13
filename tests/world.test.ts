@@ -6,6 +6,7 @@ import type { ToolCallContext } from 'cortico/core/types.ts';
 import { dryMountWorld, fakeWorldContext } from 'cortico/extensions/dry-mount.ts';
 import { GENESIS_DEFAULTS } from '../src/config.ts';
 import { GENESIS } from '../src/definition.ts';
+import { cellIndexFor, climateAt, type Site } from '../src/site.ts';
 import {
   BUILD_SPECS,
   KILN_STORE_RESOURCES,
@@ -26,6 +27,8 @@ import {
   depositTo,
   foundSite,
   habitatStatus,
+  habitatInteriorC,
+  structureInteriorC,
   withdrawFrom,
   migratePipes,
   migrateYardFluids,
@@ -62,19 +65,32 @@ import {
   CHEMICAL_RECIPES,
   chemicalBayKey,
   parseChemicalBayKey,
+  EXTRACT_GAS_SPECS,
+  FIRE_FUEL_KJ,
+  CANNED_AMMONIA_PER_CAN_KG,
   plantingClimateC,
   sowAt,
   applyAlgae,
+  renameSite,
+  noteSite,
+  clearSiteNotes,
+  SITE_NOTE_LIMIT,
+  addNotebookEntry,
+  clearNotebook,
+  notebookText,
+  NOTEBOOK_LIMIT,
+  NOTEBOOK_TEXT_LIMIT,
   type GameState,
   type StructureRecord,
 } from '../src/game.ts';
 import { SAIL_COST_KJ, SAIL_KJ_PER_HOME_HOUR, SAIL_UPKEEP_KJ_PER_HOUR } from '../src/power.ts';
 import { createSystem } from '../src/system.ts';
+import { ANIMAL_MIN_PER_PLANET, respawnAnimals } from '../src/animal.ts';
 import { oxygenLiters } from '../src/units.ts';
 import { infoText } from '../src/info.ts';
 import { inspectPlantText } from '../src/inspect.ts';
 import { protocolStatus } from '../src/protocol.ts';
-import { advancePlant, COLONY_HARVEST_FRACTION, growthFactor, harvestPlant, newPlant, NUTRIENT_GROWTH_FLOOR, N_FIXATION_SPECIES, nFixationRate, resourceLabel, waterFactorOf, type PlantRecord, type SpeciesId } from '../src/flora.ts';
+import { advancePlant, COLONY_HARVEST_FRACTION, SPECIES, SPECIES_IDS, growthFactor, harvestPlant, newPlant, NUTRIENT_GROWTH_FLOOR, N_FIXATION_SPECIES, nFixationRate, resourceLabel, waterFactorOf, type PlantRecord, type SpeciesId } from '../src/flora.ts';
 import { PIPE_BUFFER_KG, SEALER_CAPACITY_KG, KILN_CAPACITY_KG } from '../src/life.ts';
 import { BATTERY_LEVELS, batteryCapacityKj, cloudRentRate, hoursUntilShopOpen } from '../src/trade.ts';
 import type { GenesisPanelState } from '../src/panel-types.ts';
@@ -223,19 +239,24 @@ describe('Genesis World', () => {
     await two.stop();
   });
 
-  it('工具表是 47 个，含创世/建造/奇观/倍速/管路/施肥/单站作物/暂停', () => {
+  it('工具表是 41 个，含创世/建造/奇观/倍速/管路/施肥/暂停/工作笔记，且并掉了七个重复入口', () => {
     const world = makeWorld();
     const names = world.tools().map((tool) => tool.name);
-    expect(names.length).toBe(47);
+    expect(names.length).toBe(41);
     expect(names).toContain('genesis_create');
     expect(names).toContain('genesis_install');
     expect(names).toContain('genesis_wonder');
     expect(names).toContain('genesis_speed');
     expect(names).toContain('genesis_pipe');
     expect(names).toContain('genesis_fertilize');
-    expect(names).toContain('genesis_crops');
     expect(names).toContain('genesis_pause');
+    expect(names).toContain('genesis_notebook');
     expect(names).not.toContain('genesis_algae');
+    // 4.14.0 并掉的七个入口：menu 并入 create、terrain 并入 look、sun 并入 time、
+    // transit 并入 card、recipes 并入 upgrade、crops 并入 flora、burn 早已停用。
+    for (const gone of ['genesis_menu', 'genesis_terrain', 'genesis_sun', 'genesis_transit', 'genesis_recipes', 'genesis_crops', 'genesis_burn']) {
+      expect(names).not.toContain(gone);
+    }
   });
 
   it('施肥是一个入口、五种料（4.0.0）', () => {
@@ -737,6 +758,45 @@ describe('Genesis World', () => {
     expect(debt.oxygen).toBeCloseTo(3.36 + 20 * 2 * 0.1, 2);
   });
 
+  it('断供要持续超过 1 母星时才预警：一小时的取整短缺不算（4.16.2）', () => {
+    const system = createSystem({ seed: 909091, starMass: 1, planetCount: 4, maxMoons: 2 });
+    const T0 = 1_700_000_000_000;
+    const base = startGame(system, { starName: '长庚', homeName: '栖原' }, T0);
+    // 舱里刚好差一点点水（20 人 1 小时要 0.4 L）：这是取整抖动，不是真断供。
+    const transient: GameState = {
+      ...base,
+      energyKj: 50_000,
+      stores: { [SHIP_POD_ID]: { biomass: 40, water_drink: 0.3996, oxygen: 24 } },
+      lastLifeHomeHours: nowPlanetHours(base, T0),
+    };
+    const once = advanceLife(system, transient, T0 + base.msPerPlanetHour);
+    expect(once.events.filter((e) => e.type === 'genesis.lowstock')).toHaveLength(0);
+    expect(once.state.cryoShortHours ?? 0).toBe(0);
+    // 下一小时补上水，断供状态应当被清掉。
+    const refilled: GameState = {
+      ...once.state,
+      stores: { [SHIP_POD_ID]: { biomass: 40, water_drink: 20, oxygen: 24 } },
+      lastLifeHomeHours: nowPlanetHours(once.state, T0 + base.msPerPlanetHour),
+    };
+    const after = advanceLife(system, refilled, T0 + 2 * base.msPerPlanetHour);
+    expect(after.state.cryoShortSince).toBeUndefined();
+    expect(after.events.filter((e) => e.type === 'genesis.lowstock')).toHaveLength(0);
+
+    // 真断供：连着一小时给不齐，第二小时才记账、才预警。
+    const empty: GameState = {
+      ...base,
+      energyKj: 50_000,
+      stores: { [SHIP_POD_ID]: {} },
+      lastLifeHomeHours: nowPlanetHours(base, T0),
+    };
+    const first = advanceLife(system, empty, T0 + base.msPerPlanetHour);
+    expect(first.state.cryoShortHours ?? 0).toBe(0);
+    expect(first.events.filter((e) => e.type === 'genesis.lowstock')).toHaveLength(0);
+    const second = advanceLife(system, { ...first.state, lastLifeHomeHours: nowPlanetHours(first.state, T0 + base.msPerPlanetHour) }, T0 + 2 * base.msPerPlanetHour);
+    expect(second.state.cryoShortHours).toBe(1);
+    expect(second.events.some((e) => e.type === 'genesis.lowstock' && e.text.includes('断供'))).toBe(true);
+  });
+
   it('暂停：时钟停住，继续时不跳时间，在途时刻一起后移（4.4.0）', () => {
     const system = createSystem({ seed: 246810, starMass: 1, planetCount: 4, maxMoons: 2 });
     const T0 = 1_700_000_000_000;
@@ -1065,6 +1125,134 @@ describe('Genesis World', () => {
     expect(task(dried, 'food').progress).toBeCloseTo(1, 3);
   });
 
+  it('居所温度按它自己那颗行星算，不会串到下一颗（4.16.3）', () => {
+    const system = createSystem({ seed: 606060, starMass: 1, planetCount: 4, maxMoons: 2 });
+    const T0 = 1_700_000_000_000;
+    const base = startGame(system, { starName: '长庚', homeName: '栖原' }, T0);
+    // 挑一颗有地表的行星，且不是索引 1：planetIndex 是 1 起算，之前少减了 1，会读到下一颗的气候
+    // （下一颗常常是气态巨星，于是居所按 18℃ 兜底、温室直接没有室内温度）。
+    let planetIndex = 0;
+    for (let k = 2; k <= system.planets.length; k += 1) {
+      if (system.planets[k - 1]!.surface.kind === 'terrestrial') {
+        planetIndex = k;
+        break;
+      }
+    }
+    expect(planetIndex).toBeGreaterThan(1);
+    const { i, j } = cellIndexFor(0, 0);
+    const site = {
+      key: `p${planetIndex}@0.0,0.0`,
+      planetIndex,
+      latDeg: 0,
+      lonDeg: 0,
+      cellI: i,
+      cellJ: j,
+      kind: 'land',
+      foundedHomeHours: 0,
+      nutrients: { n: 0.5, p: 0.5, k: 0.5, trace: 0.5 },
+    } as unknown as Site;
+    const habitat = { id: 'h-1', kind: 'habitat', siteKey: site.key, planetIndex, builtHomeHours: 0 } as StructureRecord;
+    const state: GameState = { ...base, sites: [site], structures: [habitat], energyKj: 0, grids: {} };
+    const planet = system.planets[planetIndex - 1]!;
+    const expected = climateAt(
+      planet.surface as never,
+      0,
+      0,
+      nowPlanetHours(state, T0),
+      state.calendar.planetDaysPerYear * 24,
+      planet.obliquityDeg,
+    ).tempC;
+    // 没通电的居所 = 室外温度；错位时会读到 planets[2]（第三颗）的气候。
+    expect(habitatInteriorC(system, state, habitat, T0)).toBeCloseTo(expected, 1);
+    expect(structureInteriorC(system, state, habitat, T0)).toBeCloseTo(expected, 1);
+  });
+
+  it('协议要求三座站点各种 25 株/群，而不是两座各 100 株（4.16.3）', () => {
+    const system = createSystem({ seed: 515151, starMass: 1, planetCount: 4, maxMoons: 2 });
+    const base = startGame(system, { starName: '长庚', homeName: '栖原' }, 1_700_000_000_000);
+    const siteAt = (n: number) => ({
+      key: `p1@0.0,${n}.0`,
+      planetIndex: 1,
+      latDeg: 0,
+      lonDeg: n,
+      cellI: 0,
+      cellJ: n,
+      kind: 'land',
+      foundedHomeHours: 0,
+      nutrients: { n: 0.5, p: 0.5, k: 0.5, trace: 0.5 },
+    }) as unknown as Site;
+    const plant = (id: string) => ({ id }) as never;
+    const sites: Site[] = [siteAt(0), siteAt(1), siteAt(2)];
+    const plants = {
+      [sites[0].key]: Array.from({ length: 25 }, (_, k) => plant(`a${k}`)),
+      [sites[1].key]: Array.from({ length: 25 }, (_, k) => plant(`b${k}`)),
+      [sites[2].key]: Array.from({ length: 24 }, (_, k) => plant(`c${k}`)),
+    };
+    const state = { ...base, sites, plants } as GameState;
+    const task = protocolStatus(state).find((t) => t.id === 'sites')!;
+    expect(task.done).toBe(false);
+    expect(task.progress).toBeCloseTo(2 / 3, 3);
+    const three: GameState = { ...state, plants: { ...plants, [sites[2].key]: Array.from({ length: 25 }, (_, k) => plant(`c${k}`)) } };
+    expect(protocolStatus(three).find((t) => t.id === 'sites')!.done).toBe(true);
+  });
+
+  it('熟了的作物每隔 6 母星时再提醒一遍，不是只报一次（4.16.4）', () => {
+    const system = createSystem({ seed: 909090, starMass: 1, planetCount: 4, maxMoons: 2 });
+    const T0 = 1_700_000_000_000;
+    const base = startGame(system, { starName: '长庚', homeName: '栖原' }, T0);
+    let founded: GameState | null = null;
+    for (let lat = -60; lat <= 60 && !founded; lat += 10) {
+      for (let lon = -180; lon < 180 && !founded; lon += 10) {
+        try {
+          founded = foundSite(system, base, lat, lon, T0).state;
+        } catch {
+          /* 水面或太陡，换一格 */
+        }
+      }
+    }
+    if (!founded) throw new Error('这张地表找不到能建站的陆地');
+    const site = founded.sites[0]!;
+    const planet = system.planets[site.planetIndex - 1]!;
+    const tempC = climateAt(
+      planet.surface as never,
+      site.latDeg,
+      site.lonDeg,
+      nowPlanetHours(founded, T0),
+      founded.calendar.planetDaysPerYear * 24,
+      planet.obliquityDeg,
+    ).tempC;
+    // 挑一种温度合适的单株作物，免得它在提醒之前先应激枯掉。
+    const species = SPECIES_IDS.find((id) => {
+      const spec = SPECIES[id];
+      return spec.model === 'individual' && tempC >= spec.tempMinC && tempC <= spec.tempMaxC;
+    });
+    expect(species).toBeTruthy();
+    const genes = { tempOptC: SPECIES[species!].tempOptC, waterNeed: 0.05, growthRate: 1, yield: 1, climateTolerance: 0 };
+    const ripe: PlantRecord = { ...newPlant('ripe-1', species!, genes, 0), stage: 'ripe', progress: 1, health: 100 };
+    let state: GameState = {
+      ...founded,
+      plants: { [site.key]: [ripe] },
+      lastFloraHomeHours: nowPlanetHours(founded, T0),
+      lastRipeRemindHomeHours: undefined,
+    };
+    const ripeEvents = (events: Array<{ type: string; text: string }>) => events.filter((e) => e.type === 'genesis.ripe');
+    // 第一小时：只落锚点，不再报（成熟那一刻已经有过一次性事件）。
+    let step = advanceFlora(system, state, T0 + state.msPerPlanetHour);
+    expect(ripeEvents(step.events)).toHaveLength(0);
+    state = step.state;
+    expect(state.lastRipeRemindHomeHours).toBeGreaterThan(0);
+    // 两小时后还不够 6 小时，不重复。
+    step = advanceFlora(system, state, T0 + state.msPerPlanetHour * 3);
+    expect(ripeEvents(step.events)).toHaveLength(0);
+    // 再等 6 小时：提醒一次，并且带上站点与株数。
+    step = advanceFlora(system, step.state, T0 + state.msPerPlanetHour * 9);
+    const reminded = ripeEvents(step.events);
+    expect(reminded).toHaveLength(1);
+    expect(reminded[0]!.text).toContain('熟了没收');
+    expect(reminded[0]!.text).toContain(site.key);
+    expect(reminded[0]!.text).toContain('×1');
+  });
+
   it('仓库有湿区额度，堆场不收水氧，旧档里的液体搬进仓库（4.8.0）', () => {
     const system = createSystem({ seed: 13579, starMass: 1, planetCount: 4, maxMoons: 2 });
     const base = startGame(system, { starName: '长庚', homeName: '栖原' }, 1_700_000_000_000);
@@ -1257,7 +1445,7 @@ describe('Genesis World', () => {
     expect(res.state.energyKj).toBeCloseTo(98_000, 0);
     // 四仓各 80 kg：仓满时不再往里塞。
     expect(CHEMICAL_BAY_KG).toBe(80);
-    expect(CHEMICAL_RECIPES.map((r) => r.id)).toEqual(['ethylene', 'hdpe']);
+    expect(CHEMICAL_RECIPES.map((r) => r.id)).toEqual(['ethylene', 'hdpe', 'electrolysis', 'ammonia']);
 
     // 聚合：液态乙烯 + 底物（干出仓里的底物能被直接取用）。
     const polyState: GameState = {
@@ -1268,6 +1456,86 @@ describe('Genesis World', () => {
     const poly = advanceChemicalRooms(system, polyState, T0 + 4 * base.msPerPlanetHour);
     expect(poly.state.stores[dryOut]?.hdpe).toBeCloseTo(3, 3);
     expect(poly.state.stores[dryOut]?.chemical_waste).toBeCloseTo(0.5, 3);
+  });
+
+  it('合成氨链：电解水 9 kg 水 → 1 kg 氢 + 8 kg 氧，合成氨 1+5 → 6（4.15.0）', () => {
+    const system = createSystem({ seed: 515151, starMass: 1, planetCount: 4, maxMoons: 2 });
+    const T0 = 1_700_000_000_000;
+    const base = startGame(system, { starName: '长庚', homeName: '栖原' }, T0);
+    const room: StructureRecord = {
+      id: 'chem-1',
+      kind: 'chemical_room',
+      siteKey: 'p1@0,0',
+      planetIndex: 1,
+      builtHomeHours: 0,
+    };
+    const wetKey = chemicalBayKey('chem-1', 'wetIn');
+    const wetOut = chemicalBayKey('chem-1', 'wetOut');
+    const electrolysis: GameState = {
+      ...base,
+      energyKj: 100_000,
+      structures: [room],
+      stores: { [wetKey]: { water: 9 } },
+      lastChemicalHomeHours: nowPlanetHours(base, T0),
+    };
+    const got = advanceChemicalRooms(system, electrolysis, T0 + 2 * base.msPerPlanetHour);
+    expect(got.state.stores[wetOut]?.hydrogen_gas).toBeCloseTo(1, 3);
+    expect(got.state.stores[wetOut]?.oxygen).toBeCloseTo(8, 3);
+    // 用户定案：电解一批 9 kg 水要 60,000 kJ。
+    expect(got.state.energyKj).toBeCloseTo(40_000, 0);
+
+    const synthState: GameState = {
+      ...base,
+      energyKj: 100_000,
+      structures: [room],
+      stores: { [wetKey]: { hydrogen_gas: 1, nitrogen_gas: 5 } },
+      lastChemicalHomeHours: nowPlanetHours(base, T0),
+    };
+    const synth = advanceChemicalRooms(system, synthState, T0 + 4 * base.msPerPlanetHour);
+    expect(synth.state.stores[wetOut]?.ammonia_gas).toBeCloseTo(6, 3);
+    expect(synth.state.energyKj).toBeCloseTo(96_000, 0);
+    expect(CHEMICAL_RECIPES.map((r) => r.id)).toEqual(['ethylene', 'hdpe', 'electrolysis', 'ammonia']);
+  });
+
+  it('氮/氢接进既有体系：抽氮 2 kg/时、氢能烧、一罐液氨 2 kg（4.15.0）', () => {
+    expect(EXTRACT_GAS_SPECS.nitrogen).toEqual({
+      name: '氮',
+      resource: 'nitrogen_gas',
+      perHour: 2,
+      min: 0.5,
+    });
+    expect(FIRE_FUEL_KJ.hydrogen_gas).toBe(30_000);
+    // 氢给满 60,000 就成零损耗电池了：燃烧值刻意只有电解成本的一半。
+    expect(FIRE_FUEL_KJ.hydrogen_gas).toBeLessThan(60_000);
+    expect(CANNED_AMMONIA_PER_CAN_KG).toBe(2);
+    const warehouse = { id: 'wh-1', kind: 'warehouse', siteKey: 'p1@0,0', planetIndex: 1 } as unknown as StructureRecord;
+    expect(storeCapacityKg(warehouse, 'nitrogen_gas')).toBe(60);
+    expect(storeCapacityKg(warehouse, 'hydrogen_gas')).toBe(60);
+  });
+
+  it('封装器一罐液氨要 2 kg：4 kg 液氨只能装 2 罐（4.15.0）', () => {
+    const system = createSystem({ seed: 616161, starMass: 1, planetCount: 4, maxMoons: 2 });
+    const T0 = 1_700_000_000_000;
+    const base = startGame(system, { starName: '长庚', homeName: '栖原' }, T0);
+    const sealer = {
+      id: 'sealer-1',
+      kind: 'sealer',
+      siteKey: 'p0@0,0',
+      planetIndex: 0,
+      builtHomeHours: 0,
+    } as unknown as StructureRecord;
+    const state: GameState = {
+      ...base,
+      energyKj: 100_000,
+      structures: [sealer],
+      stores: { 'sealer-1': { ammonia_liquid: 4 } },
+      inventory: { ...base.inventory, cylinder: 2 },
+      lastLifeHomeHours: nowPlanetHours(base, T0),
+    };
+    const res = advanceLife(system, state, T0 + base.msPerPlanetHour);
+    expect(res.state.stores['sealer-1']?.canned_ammonia).toBe(2);
+    expect(res.state.stores['sealer-1']?.ammonia_liquid).toBeUndefined();
+    expect(res.state.inventory.cylinder ?? 0).toBe(0);
   });
 
   it('火电也能烧湿燃料：乙烯从自己的湿仓烧，每小时最多 4 kg（4.13.0）', () => {
@@ -1351,5 +1619,146 @@ describe('Genesis World', () => {
     const after = tick(system, mining, NOW + 2 * foundedState.msPerPlanetHour);
     expect(after.state.tungsten).toBeGreaterThan(before);
     expect(after.state.lastMinerHomeHours).toBeGreaterThan(nowPlanetHours(foundedState, NOW));
+  });
+
+  it('旧档没有采矿锚点时，第一次 tick 先落锚，第二次才采矿（4.14.1）', () => {
+    const NOW = 1_700_000_000_000;
+    const system = createSystem({ seed: 313131, starMass: 1, planetCount: 4, maxMoons: 2 });
+    const base = startGame(system, { starName: '长庚', homeName: '栖原' }, NOW);
+    const founded = (() => {
+      for (const lat of [60, -60, 20, -20, 0]) {
+        for (const lon of [0, 40, -40, 90]) {
+          try {
+            return foundSite(system, base, lat, lon, NOW);
+          } catch {
+            // 海面/冰盖，换一格。
+          }
+        }
+      }
+      throw new Error('找不到能建站的地方');
+    })();
+    const siteKey = founded.state.sites[founded.state.sites.length - 1]!.key;
+    const home = base.homePlanetIndex;
+    const mining: GameState = {
+      ...founded.state,
+      energyKj: 200_000,
+      structures: [{ id: 'miner-1', kind: 'miner', siteKey, planetIndex: home, builtHomeHours: 0 }],
+      lastSettledHomeHours: nowPlanetHours(founded.state, NOW),
+    };
+    delete (mining as { lastMinerHomeHours?: number }).lastMinerHomeHours;
+    const first = tick(system, mining, NOW + 1 * founded.state.msPerPlanetHour);
+    expect(first.state.lastMinerHomeHours).toBeGreaterThan(0);
+    expect(first.state.tungsten).toBe(mining.tungsten);
+    const second = tick(system, first.state, NOW + 3 * founded.state.msPerPlanetHour);
+    expect(second.state.tungsten).toBeGreaterThan(mining.tungsten);
+  });
+
+  it('站点可以起名、记备忘，备忘最多 20 条（4.14.0）', () => {
+    const site = {
+      key: 'p1@10.0,20.0',
+      planetIndex: 0,
+      latDeg: 10,
+      lonDeg: 20,
+      cellI: 1,
+      cellJ: 2,
+      kind: 'land',
+      foundedHomeHours: 0,
+      nutrients: { n: 0.5, p: 0.5, k: 0.5, trace: 0.5 },
+    } as unknown as Site;
+    const base = { sites: [site] } as unknown as GameState;
+
+    const named = renameSite(base, site.key, '北坡试验田');
+    expect(named.name).toBe('北坡试验田');
+    expect(named.state.sites[0].name).toBe('北坡试验田');
+    expect(named.state.sites[0].key).toBe(site.key);
+    expect(() => renameSite(base, site.key, 'x'.repeat(25))).toThrow(/24/);
+    expect(() => renameSite(base, 'p9@0.0,0.0', '哪')).toThrow(/没有这个站点/);
+    // 传空串 = 清掉名字
+    expect(renameSite(named.state, site.key, '').state.sites[0].name).toBeUndefined();
+
+    let state = base;
+    for (let i = 0; i < SITE_NOTE_LIMIT + 3; i += 1) {
+      state = noteSite(state, site.key, '第 ' + i + ' 条', '0栖原年-1日-0时').state;
+    }
+    const notes = state.sites[0].notes ?? [];
+    expect(notes).toHaveLength(SITE_NOTE_LIMIT);
+    expect(notes[notes.length - 1].text).toBe('第 ' + (SITE_NOTE_LIMIT + 2) + ' 条');
+    expect(() => noteSite(base, site.key, '   ', 't')).toThrow(/不能是空的/);
+    expect(() => noteSite(base, site.key, 'x'.repeat(201), 't')).toThrow(/200/);
+    // 移动途中不许记
+    expect(() => noteSite({ ...base, transit: { kind: 'surface' } } as unknown as GameState, site.key, '记一笔', 't')).toThrow(/移动途中/);
+    // 清空
+    expect(clearSiteNotes(state, site.key).sites[0].notes).toBeUndefined();
+  });
+
+  it('工作笔记：记一条、按上限挤掉旧的、最近的排在前面（4.16.0）', () => {
+    const base = { notebook: [] } as unknown as GameState;
+    let state = addNotebookEntry(base, '夜里维护费会把电池抽干，天亮前留 2 万 kJ', '0栖原年-1日-22时').state;
+    state = addNotebookEntry(state, '苔原站先种地衣：速生草在 0℃ 以下会应激', '0栖原年-2日-3时').state;
+    expect(state.notebook ?? []).toHaveLength(2);
+    const text = notebookText(state);
+    expect(text).toMatch(/工作笔记（2\//);
+    // 最近的在前
+    expect(text.indexOf('苔原站')).toBeLessThan(text.indexOf('夜里维护费'));
+
+    for (let i = 0; i < NOTEBOOK_LIMIT + 5; i += 1) {
+      state = addNotebookEntry(state, '第 ' + i + ' 条', 't').state;
+    }
+    const book = state.notebook ?? [];
+    expect(book).toHaveLength(NOTEBOOK_LIMIT);
+    expect(book[book.length - 1].text).toBe('第 ' + (NOTEBOOK_LIMIT + 4) + ' 条');
+
+    expect(() => addNotebookEntry(base, '   ', 't')).toThrow(/不能是空的/);
+    expect(() => addNotebookEntry(base, 'x'.repeat(NOTEBOOK_TEXT_LIMIT + 1), 't')).toThrow(/300/);
+    expect(clearNotebook(state).notebook).toBeUndefined();
+    expect(notebookText(base)).toMatch(/还是空的/);
+  });
+
+  it('野生动物会补回最低保有量：间隔随机、地点随机，到量就停（4.16.5）', () => {
+    const system = createSystem(SPEC);
+    const NOW = 1_700_000_000_000;
+    const base = startGame(system, { starName: '长庚', homeName: '栖原' }, NOW);
+    const planet = system.planets.find((p) => p.kind === 'rocky' && p.surface.kind === 'terrestrial');
+    expect(planet).toBeTruthy();
+    const planetIndex = system.planets.indexOf(planet!) + 1;
+    const empty = {
+      ...base,
+      animals: [],
+      homePlanetIndex: planetIndex,
+      location: { planetIndex },
+      lastAnimalSpawnHomeHours: 0,
+    };
+    // 还没到间隔（最少 12 母星时）：不补。
+    expect(respawnAnimals(system, empty, 10).spawned).toBe(0);
+    // 过了间隔：一次补几只，记下补货时刻。
+    const first = respawnAnimals(system, empty, 100);
+    expect(first.spawned).toBeGreaterThan(0);
+    expect(first.spawned).toBeLessThanOrEqual(3);
+    expect(first.animals).toHaveLength(first.spawned);
+    expect(first.spawnHomeHours).toBe(100);
+    for (const animal of first.animals) {
+      expect(animal.planetIndex).toBe(planetIndex);
+      expect(animal.ageHomeHours).toBe(0);
+    }
+    // 同一时刻再算：已经补过，不会重复补。
+    expect(respawnAnimals(system, { ...empty, lastAnimalSpawnHomeHours: 100 }, 100).spawned).toBe(0);
+    // 已经到下限：不再补。
+    const full = {
+      ...empty,
+      animals: Array.from({ length: ANIMAL_MIN_PER_PLANET }, (_, i) => ({
+        id: `x${i}`,
+        species: 'dusk_deer',
+        planetIndex,
+        latDeg: 0,
+        lonDeg: 0,
+        hunger: 0,
+        ageHomeHours: 0,
+      })),
+    };
+    expect(respawnAnimals(system, full, 100).spawned).toBe(0);
+    // 同样的输入给同样的结果。
+    const a = respawnAnimals(system, empty, 100);
+    const b = respawnAnimals(system, empty, 100);
+    expect(a.animals.map((animal) => animal.id)).toEqual(b.animals.map((animal) => animal.id));
   });
 });

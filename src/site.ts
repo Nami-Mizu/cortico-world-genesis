@@ -26,6 +26,16 @@ export interface Site {
   nutrients: NutrientStock;
   /** 冰盖站点自带冰窖里的水（L，0…100）：融雪攒、灌溉喝，同时给作物加湿润度。 */
   waterL?: number;
+  /** 自己起的名字（≤24 字）：只用于显示，`key` 不变，管路/订单/作物引用都不受影响。 */
+  name?: string;
+  /** 自己记的备忘：带星历时间，最多 20 条（新的挤掉旧的）。 */
+  notes?: SiteNote[];
+}
+
+/** 一条站点备忘。`at` 是写下的那一刻的星历短文本（如 `0栖原年-12日-8时`）。 */
+export interface SiteNote {
+  at: string;
+  text: string;
 }
 
 /**

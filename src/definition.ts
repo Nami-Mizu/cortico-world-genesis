@@ -9,11 +9,7 @@ export const GENESIS: WorldDefinition<GenesisConfigSection> = {
   create: (ctx) => new GenesisWorld({ cfg: ctx.cfg, timezone: ctx.timezone, dataDir: ctx.dataDir }),
   describe: {
     tools: describeTools(GENESIS_TOOL_DECLS, {
-      genesis_menu: {
-        zh: '看创世菜单：种子、恒星质量、行星数、卫星上限的取值范围与默认值，以及当前是否已经创世。',
-        en: 'Show the genesis menu: ranges and defaults, plus whether a world already exists.',
-      },
-      genesis_create: {
+            genesis_create: {
         zh: '创世：用种子和恒星质量生成恒星系（行星数 3–6 与卫星上限都由种子决定），给恒星和母星命名，写进存档后锁定。已经有存档时不会覆盖。',
         en: 'Create the star system from a seed and a star mass (the seed also decides how many planets and moons there are), name the star and the home world, then lock it.',
       },
@@ -21,11 +17,7 @@ export const GENESIS: WorldDefinition<GenesisConfigSection> = {
         zh: '读已部署【环境监测器】的天体的详细属性；一台都没装时什么都看不到。',
         en: 'Read detailed attributes of the bodies that have an environment monitor installed.',
       },
-      genesis_terrain: {
-        zh: '看某个天体上某坐标附近的环境（一片格子）：岩石行星给群系+海拔+均温，气态/冰巨星给风暴带（等气压面），卫星给「卫星」群系。补丁大小 = 地形视野 × 能见度。可传 moonIndex 看卫星；不传坐标就是当前位置；移动途中回出发地那一片。',
-        en: 'Show the environment around a lat/lon on a body: rocky planets give biome+elevation+temperature, gas/ice giants give storm bands, moons give the fixed moon biome. Defaults to the current position; during transit it shows the departure point.',
-      },
-      genesis_time: {
+            genesis_time: {
         zh: '看现在是什么时候（母星历法，形如「13曙光年-42曙光日-7.5曙光时」）、你在哪、有没有在移动途中。',
         en: 'Read the current time, location and whether a journey is in progress.',
       },
@@ -41,15 +33,7 @@ export const GENESIS: WorldDefinition<GenesisConfigSection> = {
         zh: '给现在所在的天体起名（行星自己起，卫星按「<行星简称>卫<序号>」自动起名）。没到过的地方不能起名。',
         en: 'Name the body you are on. Planets get your name; moons follow the automatic template.',
       },
-      genesis_sun: {
-        zh: '看此刻太阳的高度角、方位角、当地太阳时与昼夜。不需要设备；0 时只在开局经纬度是午夜。',
-        en: 'Read the sun altitude, azimuth, local solar time and day/night. No device needed.',
-      },
-      genesis_transit: {
-        zh: '看你在第几颗行星（或它的第几颗卫星）上；没有【凌日计数器】时返回「未安装凌日计数器。」。',
-        en: 'Show which planet (or moon) you are on; requires a deployed transit counter.',
-      },
-      genesis_shop: {
+                  genesis_shop: {
         zh: '看商人（母星上，12:00–23:00 营业）：收什么、卖什么、今天的价，以及信用点与库存。带 sell + amount 就是把收成卖给商人换信用点。',
         en: 'Read the merchant on the home world (open 12:00–23:00): what they buy and sell, prices, credits and stock. Pass sell + amount to sell.',
       },
@@ -77,11 +61,7 @@ export const GENESIS: WorldDefinition<GenesisConfigSection> = {
         zh: '收获：大型植物结实后收一次（整株收完）；藻类群落可以连续收，留下接种量继续长。',
         en: 'Harvest: mature plants give one full harvest; colonies can be harvested repeatedly, keeping their inoculum.',
       },
-      genesis_burn: {
-        zh: '烧干生物质发电：1 kg 换 3,750 kJ。',
-        en: 'Burn dry biomass for power: 3,750 kJ per kg.',
-      },
-      genesis_install: {
+            genesis_install: {
         zh: '安装/建造：传 id 指定装什么，全部消耗【钨】。monitor（环境监测器，150,000 kJ + 2 份钨，母星装上解锁恒星全貌）、counter（凌日计数器，150,000 kJ + 2 份钨）、sail（太阳能帆，18,000 kJ + 1 份钨，建在脚下这块陆地上，产量按它的经纬度算 4,000 kJ/母星时、维护 300，每颗行星 10 座）、greenhouse（温室核心，80,000 kJ + 1 份钨）、biome_changer（群系改变器，1,000,000 kJ + 6 份钨 + 0.5 母星时，逐格改造）、cooler/heater（气候核心，10,000 kJ + 1 份钨，各再撑 33℃）、realism（拟真环境核心，60,000 kJ + 1 份钨，人工气候惩罚减半）、setpoint（给温室设定目标温度 −60…80℃，不传 tempC 回到自动）、pump（水泵，20,000 kJ + 1 份钨）、warehouse（仓库，50,000 kJ + 2 份钨，1,000 kg）、cold_store（冷库，120,000 kJ + 2 份钨，+200 kg 保鲜）、inert_room（惰性气体室，45,000 kJ + 2 份钨 + 2 kg 纤维，要大气惰性 ≥68% 且氧 ≤22%）、drone_cluster（无人机集群，800,000 kJ + 3 份钨 + 1 母星时，serves 一个容器）、rocket（运载火箭，500,000 kJ + 4 份钨 + 0.5 母星时，250 kg）、kiln/purifier/sealer/atmo_extractor（生产链，30–80k kJ；炭化炉与封装器都自带 200 kg 料仓：炭化炉把生物质焖成活性炭+草木灰，封装器把生物质压成干粮、把氧气装瓶、把液氨装罐）、habitat（居所，200,000 kJ + 500 信用点 + 4 份钨，住 20 人）、mutation_room（诱变室，150,000 kJ + 8,000 信用点 + 3 份钨）、miner（采矿机，40,000 kJ + 2 份钨，岩石行星海拔 800 m 以上，产钨）、rectifier（整流电塔，40,000 kJ + 2 份钨，一星一座，把本地发电并进行星电网）、cloud_cluster（云超算，600,000 kJ + 40 份钨 + 4 母星时，科技线；一颗星最多两座，望远镜 lv2 起把算力租给星际商人：每座每小时最多租 4 点，8–10 信用点/点，要 4 名在册员工）、chemical_room（化学反应室，300,000 kJ + 30 份钨 + 3 母星时，科技线；一颗星最多两座，四个仓 干进/湿进/干出/湿出 各 80 kg，自动按配方做：8 kg 水 + 6 kg 生物质 → 2 kg 乙烯气 + 2 kg 底物，4 kg 液态乙烯 + 1 kg 底物 → 3 kg 高密度聚乙烯 + 0.5 kg 化学杂质）、terminal（交易终端，60,000 kJ + 2 份钨，只能建在陆地；连着通电无人机后每天自动卖 target 指定的资源一次；它同时是收货口——干散 200 kg、种子 20 袋，满了不收；传 buySpecies 还能每天自动买 1 袋随机种子）、transfer_pump（动力泵，120,000 kJ + 2 份钨 + 0.5 母星时，两个口：进口从仓库/居所/着陆舱或产水设备抽，出口往 5 km 内另一处送，200 kg/母星时——水、氧这类只能装容器里的货跨站点就靠它）。水泵、净化器、抽氧提取器建好后要用 `genesis_pipe` 接管：泵→净化器、净化器→仓库/居所/着陆舱、提取器→居所/着陆舱，动力泵的进口加 `input: true`；没接就不产，管长 5 km。水、饮用水和氧气不能倒在露天堆场上，只能进仓库（湿区各 300 L/300 L/60 kg）、居所或着陆舱。',
         en: 'Install/build by id; every structure eats tungsten. monitor (150,000 kJ + 2), counter (2), sail (6,000 kJ + 1, on the land you stand on; output follows its own lat/lon), greenhouse (1), biome_changer (1M kJ + 6), cooler/heater (10,000 + 1), realism (60,000 + 1), setpoint (target −60…80℃), pump (1), warehouse (2, 1,000 kg), cold_store (2), inert_room (2 + 2 kg fiber), drone_cluster (800,000 + 3, serves a container), rocket (500,000 + 4, 250 kg), kiln/purifier/sealer (60,000 + 1; kiln and sealer each have their own 200 kg hopper — kiln turns biomass into charcoal + ash, sealer presses dry food, bottles oxygen and cans liquid ammonia)/atmo_extractor, habitat (200,000 + 500 credits + 4), mutation_room (150,000 + 8,000 credits + 3), miner (40,000 + 2, rocky planet above 800 m, yields tungsten), rectifier (40,000 + 2, one per planet, joins local power to the planetary grid), cloud_cluster (600,000 + 40, 4 home hours, tech charter, at most 2 per planet; once the telescope is at lv2 it rents compute to interstellar merchants: up to 4 points per building per hour at 8–10 credits, needs 4 staff), chemical_room (300,000 + 30, 3 h, tech charter; at most 2 per planet, four 80 kg bays dry-in/wet-in/dry-out/wet-out, works through its recipes automatically: 8 kg water + 6 biomass → 2 ethylene gas + 2 substrate, 4 liquid ethylene + 1 substrate → 3 HDPE + 0.5 chemical waste), terminal (60,000 + 2, land only; with a powered drone it auto-sells `target` once a day and doubles as a 200 kg / 20-bag dock buffer that refuses more when full; `buySpecies` auto-buys one random seed bag a day), transfer_pump (120,000 + 2, 0.5 h, two ports: inlet from a warehouse/habitat/pod or a water producer, outlet to another container within 5 km, 200 kg/home hour — the way water and oxygen cross a site). Pumps, purifiers and oxygen extractors need `genesis_pipe` after they are built: pump→purifier, purifier→warehouse/habitat/pod, extractor→habitat/pod, and the inlet of a transfer pump uses `input: true`; no pipe, no output, up to 5 km. Water, drinking water and oxygen cannot sit on an open yard — they go into a warehouse (wet corner: 300 L water, 300 L drinking water, 60 kg oxygen), a habitat or the pod.',
       },
@@ -89,11 +69,7 @@ export const GENESIS: WorldDefinition<GenesisConfigSection> = {
         zh: '存取与拆除：deposit 把背包里的东西放进仓库/火箭，withdraw 取出来（旁边免费，无人机 100 kJ/kg，不能跨行星），demolish 拆掉（不返能量、里面有东西就拆不了），list 看所有容器里有什么（化学反应室按 `<房间id>:<仓名>` 列四个仓），bags 看交易终端里的种子缓冲，take 从终端缓冲取一袋回背包，dry 在封装器里把生物质压成干粮（1 kg → 0.6 kg，500 kJ/kg，封装器自己就是容器），grid/grid_in/grid_out 看本地电网并在电塔 2,000 km 内搬电（单次 10,000 kJ、0.1 母星时、损耗 10%；`grid_in` 是电进电池＝从电网取，`grid_out` 是电出电池＝存进电网）。',
         en: 'Deposit/withdraw (free beside it, 100 kJ/kg by drone, never across planets), demolish an empty structure, list every container, `bags` to read a trading terminal seed buffer, `take` to move one bag back to your pack, `dry` to press biomass into dry food inside a sealer (1 kg → 0.6 kg, 500 kJ/kg; the sealer is itself the container), and grid/grid_in/grid_out to inspect or tap the planetary grid (10,000 kJ per call, 0.1 home hour, 10% loss, within 2,000 km of the tower; `grid_in` moves power into the battery = take from the grid, `grid_out` moves it into the grid = store it there).',
       },
-      genesis_recipes: {
-        zh: '一张表看全所有建筑与设备的造价（含钨的份数）、耗时、维护费、容量，以及每种作物的适温/周期/产量/需要的四维养分与商人收购价。',
-        en: 'One table of every structure cost (including tungsten), time, upkeep, capacity, plus each crop temperature, cycle, yield, nutrient needs and sale price.',
-      },
-      genesis_look: {
+            genesis_look: {
         zh: '看「此刻、这里」：脚下群系/海拔/气温、太阳与昼夜、近处 5×5 地形、200 km 内的站点与建筑（含在建）、天上能看见什么，最后一句总结。移动途中看不了。',
         en: 'Look around right here, right now: ground, sun, a 5×5 patch, sites and structures within 200 km, and what is visible in the sky. Not while travelling.',
       },
@@ -174,8 +150,12 @@ export const GENESIS: WorldDefinition<GenesisConfigSection> = {
         en: 'Mark a territory for one grazing species (3 km default, 10 max): they patrol it, drive off other species, but move faster and get hungrier. One per species; hunters (including cats) cannot claim territory.',
       },
       genesis_tools: {
-        zh: '工具总表：全部 44 个工具各一行——做什么、关键参数、一句提醒。不带 query 给整张表，带 query 只挑相关的几行。',
-        en: 'Tool reference: one line per tool (all 44) — what it does, key arguments, one caveat. No query returns the whole table; a query narrows it down.',
+        zh: '工具总表：全部 41 个工具各一行——做什么、关键参数、一句提醒。不带 query 给整张表，带 query 只挑相关的几行。',
+        en: 'Tool reference: one line per tool (all 41) — what it does, key arguments, one caveat. No query returns the whole table; a query narrows it down.',
+      },
+      genesis_notebook: {
+        zh: '工作笔记：把操作要点、踩过的坑、下次要注意的事记下来（≤300 字一条，最多 40 条，新的挤掉旧的）。不带参数看全部，text 追加，clear 清空；再创世时会带到下一颗星。面板「概况」页会显示最近 5 条。',
+        en: 'Your own notebook: record operating tips, pitfalls and lessons (up to 300 characters each, 40 entries, oldest dropped). No argument lists them all; `text` appends one; `clear` wipes it. Carried across re-genesis, and the overview panel shows the latest five.',
       },
     }),
     events: [
@@ -195,6 +175,7 @@ export const GENESIS: WorldDefinition<GenesisConfigSection> = {
       { type: 'genesis.animals_fed', description: { zh: '野外的动物啃了地里熟透没摘的作物。', en: 'Wild animals grazed on ripe crops left unharvested.' } },
     { type: 'genesis.hand', description: { zh: '人类在面板上按了动能发电机（同一个母星时内的多次按压会合并成一条）。', en: 'A human cranked the kinetic generator on the panel (multiple presses within one planet-hour are merged into one event).' } },
     { type: 'genesis.rent', description: { zh: '【云超算】把算力租给了星际商人：每天一条结算播报，不按小时刷屏。', en: 'The cloud cluster rented compute to an interstellar merchant — one daily settlement notice, not one per hour.' } },
+    { type: 'genesis.wildlife', description: { zh: '野外补充了新的野生动物（每颗行星按最低保有量慢慢补回来）。', en: 'New wild animals appeared — each planet is slowly topped back up to its minimum population.' } },
     ],
   },
 };

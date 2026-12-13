@@ -45,6 +45,8 @@ export {
   CHEMICAL_RECIPES,
   chemicalBayKey,
   parseChemicalBayKey,
+  EXTRACT_GAS_SPECS,
+  CANNED_AMMONIA_PER_CAN_KG,
   advanceArms,
   advanceMiners,
   advanceTerminals,

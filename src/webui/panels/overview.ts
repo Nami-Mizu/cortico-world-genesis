@@ -62,7 +62,8 @@ const panel: WebUiPanel = {
     const status = card(ctx, '状况');
     const vital = card(ctx, '要紧的数');
     const todo = card(ctx, '下一步');
-    shell.body.append(lockedNote, status.el, vital.el, todo.el);
+    const notes = card(ctx, '工作笔记');
+    shell.body.append(lockedNote, status.el, vital.el, todo.el, notes.el);
 
     const render = (): void => {
       shell.update(state);
@@ -71,6 +72,7 @@ const panel: WebUiPanel = {
         status.body.replaceChildren();
         vital.body.replaceChildren();
         todo.body.replaceChildren();
+        notes.body.replaceChildren();
         return;
       }
       lockedNote.textContent = '';
@@ -117,6 +119,19 @@ const panel: WebUiPanel = {
         list.append(item);
       }
       todo.body.replaceChildren(list);
+
+      const book = state.notebook ?? [];
+      if (book.length === 0) {
+        notes.body.replaceChildren(ctx.ui.h('div', 'gx-empty', '还没有笔记。让 Agent 用 genesis_notebook 记一条操作要点，下次换会话也能接上。'));
+      } else {
+        const bookList = ctx.ui.h('div', 'gx-list');
+        for (const entry of [...book].reverse()) {
+          const item = ctx.ui.h('div', 'gx-item');
+          item.append(ctx.ui.h('span', 'gx-faint', entry.at), ctx.ui.h('span', 'gx-gap'), ctx.ui.h('span', 'gx-num', entry.text));
+          bookList.append(item);
+        }
+        notes.body.replaceChildren(bookList);
+      }
     };
 
     const load = async (): Promise<void> => {

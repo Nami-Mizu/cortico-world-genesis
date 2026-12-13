@@ -20,3 +20,4 @@ export const POD_LIMIT_LABELS = { food: '口粮', water: '水', oxygen: '氧气'
  * 而浏览器包不该为此把整份物种表打进去。
  */
 export const ALGAE_FIXER_SPECIES = ['cyanobacteria', 'diatom', 'ice_alga'] as const;
+

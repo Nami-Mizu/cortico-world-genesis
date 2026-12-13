@@ -93,18 +93,25 @@ const panel: WebUiPanel = {
       for (const site of f.sites) {
         const rowEl = ctx.ui.h('div', 'gx-item');
         const active = site.key === siteKey;
-        const pick = ctx.ui.button(site.key, {
+        const pick = ctx.ui.button(site.name ?? site.key, {
           size: 'sm',
           variant: active ? 'primary' : undefined,
           onClick: () => void pickSite(site.key),
         });
+        pick.title = site.name ? `${site.name}（${site.key}）` : site.key;
         const wet = site.wetness === null || site.wetness === undefined ? '—' : `${Math.round(site.wetness * 100)}%`;
         const fert = site.fertility === null || site.fertility === undefined ? '—' : `${Math.round(site.fertility * 100)}%`;
         rowEl.append(
           pick,
-          ctx.ui.h('span', 'gx-dim', `${site.kind === 'water' ? '水边湿地' : '旱地'} · 湿 ${wet} · 肥 ${fert} · ${site.plants} 株/群${site.ripe > 0 ? ` · ${site.ripe} 熟` : ''}`),
+          ctx.ui.h('span', 'gx-dim', `${site.name ? `${site.key} · ` : ''}${site.kind === 'water' ? '水边湿地' : '旱地'} · 湿 ${wet} · 肥 ${fert} · ${site.plants} 株/群${site.ripe > 0 ? ` · ${site.ripe} 熟` : ''}`),
         );
         sitesCard.append(rowEl);
+        // 选中站点时把它的备忘露出来：模型记下的「该种什么、出过什么事」就显示在这儿。
+        if (active && (site.notes ?? []).length > 0) {
+          for (const note of site.notes ?? []) {
+            sitesCard.append(ctx.ui.h('div', 'gx-faint', `　记着：${note.at} ${note.text}`));
+          }
+        }
       }
       for (const planter of f.planters ?? []) {
         const rowEl = ctx.ui.h('div', 'gx-item');
@@ -133,7 +140,12 @@ const panel: WebUiPanel = {
       }
       // 只画选中的那一站：以前是全部站点混在一起、还截到 40 行，站点一多就整块画不出来。
       const crops = (f.crops ?? []).filter((crop) => crop.site === siteKey);
-      const title = siteKey.startsWith('planter:') ? `作物 · 种植盆 ${siteKey.slice('planter:'.length)}` : `作物 · ${siteKey}`;
+      const siteName = f.sites.find((s) => s.key === siteKey)?.name;
+      const title = siteKey.startsWith('planter:')
+        ? `作物 · 种植盆 ${siteKey.slice('planter:'.length)}`
+        : siteName
+          ? `作物 · ${siteName}（${siteKey}）`
+          : `作物 · ${siteKey}`;
       cropsCard.append(head(title));
       if (crops.length === 0) {
         cropsCard.append(ctx.ui.h('div', 'gx-empty', '这里还没有作物：在种子区选一袋，种到选中站点或种植盆里。'));

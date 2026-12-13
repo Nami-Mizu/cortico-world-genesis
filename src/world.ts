@@ -50,6 +50,14 @@ import {
   dryFood,
   sealerAt,
   nameBody,
+  renameSite,
+  noteSite,
+  clearSiteNotes,
+  SITE_NOTE_LIMIT,
+  addNotebookEntry,
+  clearNotebook,
+  notebookText,
+  NOTEBOOK_LIMIT,
   pressGenerator,
   REAL_MS_PER_HOUR,
   returnHome,
@@ -190,7 +198,7 @@ import { ProfileStore, consumeRecreate, exportProfile, recreateBlockers } from '
 import { applyAlgae, breedAt, greenhouseClimate, PLANTER_CLIMATE, PLANTER_SUBSTRATE, PUMP_MAX_WETNESS } from './game.ts';
 import { inspectPlantText } from './inspect.ts';
 import type { ClimateSample } from './flora.ts';
-import { ANIMAL_SPECIES, animalSpecies, animalsNear, setTerritory, territoryFor, PATROL_RADIUS_DEFAULT_KM } from './animal.ts';
+import { ANIMAL_SPECIES, animalSpecies, animalsNear, seedAnimals, setTerritory, territoryFor, PATROL_RADIUS_DEFAULT_KM } from './animal.ts';
 
 const ENV_PROMPT_FILE = fileURLToPath(new URL('./ENV_PROMPT.md', import.meta.url));
 
@@ -287,7 +295,16 @@ const MOVE_PARAMETERS = {
   required: ['kind'],
 } as const;
 
-const LOOK_PARAMETERS = { type: 'object', additionalProperties: false, properties: {} } as const;
+const LOOK_PARAMETERS = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    lat: { type: 'number', minimum: -90, maximum: 90, description: '可选：看这一片的纬度（-90 … 90）。传了 lat/lon/planetIndex 就改看那片格子，不再看脚下。' },
+    lon: { type: 'number', minimum: -180, maximum: 180, description: '可选：看这一片的经度（-180 … 180）。' },
+    planetIndex: { type: 'integer', minimum: 1, description: '可选：看第几颗行星（1 起）。远处天体要先装【环境监测器】才看得到。' },
+    moonIndex: { type: 'integer', minimum: 1, description: '可选：看该行星的第几颗卫星（1 起）。' },
+  },
+} as const;
 
 const WAIT_PARAMETERS = {
   type: 'object',
@@ -324,10 +341,19 @@ const NAME_PARAMETERS = {
   type: 'object',
   additionalProperties: false,
   properties: {
-    name: { type: 'string', minLength: 1, maxLength: 12, description: '给这个天体的名字（最多 12 个字）。卫星会按模板自动起名，这里传什么都忽略。' },
-    target: { type: 'string', description: '可选：给哪个天体起名。不传就是你现在所在的天体。' },
+    name: { type: 'string', maxLength: 24, description: '名字。给天体时最多 12 个字；给站点（传了 site）时最多 24 个字。传空串就是清掉这个名字。' },
+    target: { type: 'string', description: '可选：给哪个天体起名（p2 / p2-m1）。不传就是你现在所在的天体。' },
+    site: {
+      type: 'string',
+      description: '可选：改这个站点的名字或记备忘（站点 key，如 p4@38.0,-129.0）。传了它就只作用于站点，不再改天体名。',
+    },
+    note: {
+      type: 'string',
+      description: '给站点记一条备忘（≤200 字）：种了什么、发生过什么、下一步打算。会自动带上当前星历时间，最多留 20 条。',
+    },
+    clear: { type: 'boolean', description: '只对站点生效：清空这个站点的全部备忘。' },
   },
-  required: ['name'],
+  required: [],
 } as const;
 
 const MONITOR_PARAMETERS = {
@@ -411,6 +437,15 @@ const PAUSE_PARAMETERS = {
   additionalProperties: false,
   properties: {
     run: { type: 'boolean', description: 'true = 继续；false = 暂停；不传 = 切换。' },
+  },
+} as const;
+
+const NOTEBOOK_PARAMETERS = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    text: { type: 'string', description: '要记下的一条（≤300 字）。不传就只看笔记。' },
+    clear: { type: 'boolean', description: 'true = 清空整本笔记（慎用）。' },
   },
 } as const;
 
@@ -516,7 +551,7 @@ const INSTALL_PARAMETERS = {
         'greenhouse=温室核心；biome_changer=群系改变器；cooler=制冷核心；heater=制热核心；pump=水泵；' +
         'warehouse=仓库（只能建在陆地站点，1,000 kg）；drone_cluster=无人机集群（要 serves 一个仓库，远程取货 100 kJ/kg）；rocket=运载火箭（250 kg，星际航行时跟着走）；' +
         'kiln=炭化炉（生物质→活性炭+灰）；purifier=净化器（水+活性炭→饮用水）；sealer=封装器（氧气+钢瓶→氧气瓶）；' +
-        'atmo_extractor=大气提取器（O₂>15% 时产氧）；habitat=居所（住 20 人，每小时自动扣补给）；mutation_room=辐射诱变室（种子→突变种子）；' +
+        'atmo_extractor=大气提取器（氧气走管路供居所/着陆舱；氨、甲烷、氮气进仓库，extractGas 选，抽氮要大气含氮 ≥50%）；habitat=居所（住 20 人，每小时自动扣补给）；mutation_room=辐射诱变室（种子→突变种子）；' +
         'cold_store=冷库（120,000 kJ，+200 kg，腐烂 ×0.5，300 kJ/母星时）；inert_room=惰性气体室（45,000 kJ + 2 kg 纤维，+120 kg，腐烂 ×0.75，不耗电；' +
         '要求所在天体惰性气体 ≥ 68% 且氧气 ≤ 22%）；' +
         'miner=采矿机（40,000 kJ + 2 份钨，只能建在岩石行星海拔 800 m 以上的陆地，采钨）；' +
@@ -542,8 +577,10 @@ const INSTALL_PARAMETERS = {
     site: { type: 'string', description: '可选：装在哪个站点（温室/改变器/气候核心/仓库/水泵用）；空天母舰上的子建筑写 carrier:<母舰 id>。不传就是脚下那个。' },
     extractGas: {
       type: 'string',
-      enum: ['oxygen', 'ammonia', 'methane'],
-      description: 'atmo_extractor 抽哪种气：oxygen（默认）/ ammonia / methane。大气里没有这种气就抽不出来。',
+      enum: ['oxygen', 'ammonia', 'methane', 'nitrogen'],
+      description:
+        'atmo_extractor 抽哪种气：oxygen（默认，走管路进居所/着陆舱）/ ammonia / methane / nitrogen。' +
+        '氮气要大气里氮 ≥50%（薄/厚大气都够），产 2 kg/时，进同站点仓库或母舰货舱；氨/甲烷 1 kg/时、门槛 0.5%。',
     },
     recipes: {
       type: 'array',
@@ -614,12 +651,6 @@ const RECIPES_PARAMETERS = { type: 'object', additionalProperties: false, proper
 
 export const GENESIS_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
   {
-    name: 'genesis_menu',
-    description: '看创世菜单：种子、恒星质量、行星数、卫星上限的可选范围、默认值，以及现在还能不能创世。',
-    tags: ['read'],
-    parameters: NO_ARGS,
-  },
-  {
     name: 'genesis_create',
     description:
       '创世：按给定种子与旋钮生成恒星系，并给恒星和母星命名，写入存档后锁定（再调用不会覆盖，也不会再返回星卡——它不是查询手段）。' +
@@ -632,15 +663,6 @@ export const GENESIS_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
     description: '读当前这颗星球的星卡：恒星、每颗行星的质量/半径/重力/温度/大气/宜居、卫星。',
     tags: ['read'],
     parameters: NO_ARGS,
-  },
-  {
-    name: 'genesis_terrain',
-    description:
-      '看「附近」的环境（一片格子，不是单个点）。不传坐标就是你现在站的地方，也可以指定任意天体与坐标。' +
-      '岩石行星给群系+海拔+均温，气态/冰巨星给风暴带（等气压面），卫星给「卫星」群系。' +
-      '补丁半径 = 配置里的地形视野 × 该天体的能见度。移动途中改回出发地那一片（附剩余时间）。',
-    tags: ['read'],
-    parameters: TERRAIN_PARAMETERS,
   },
   {
     name: 'genesis_time',
@@ -668,18 +690,6 @@ export const GENESIS_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
     description: '给你现在所在的天体起名（行星自己起，卫星按模板自动起）。没到过的地方不能起名。',
     tags: ['write'],
     parameters: NAME_PARAMETERS,
-  },
-  {
-    name: 'genesis_sun',
-    description: '看此刻太阳在你头顶的位置：高度角、方位角、当地太阳时、白天还是夜里。不需要设备。',
-    tags: ['read'],
-    parameters: NO_ARGS,
-  },
-  {
-    name: 'genesis_transit',
-    description: '看你现在在第几颗行星（或它的第几颗卫星）上。要先在所在天体部署【凌日计数器】，否则只会回「未安装凌日计数器。」。',
-    tags: ['read'],
-    parameters: NO_ARGS,
   },
   {
     name: 'genesis_shop',
@@ -728,13 +738,6 @@ export const GENESIS_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
     parameters: HARVEST_PARAMETERS,
   },
   {
-    name: 'genesis_burn',
-    description:
-      '已停用：背包里不能直接烧生物质了。想烧燃料发电，先建一座【火力发电站】（genesis_install 传 id: "fire"），再把燃料（生物质、纤维、木炭、干粮）放进它自己的燃料仓。',
-    tags: ['write'],
-    parameters: BURN_PARAMETERS,
-  },
-  {
     name: 'genesis_install',
     description:
       '安装/建造一切设备，传 id 指定装什么：monitor（环境监测器，1,000,000 kJ + 0.1 母星时，装了才能看该天体的详细属性，母星装上则解锁恒星全貌）、' +
@@ -756,16 +759,10 @@ export const GENESIS_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
     parameters: STORE_PARAMETERS,
   },
   {
-    name: 'genesis_recipes',
-    description: '一张表看全升级与维修：每一项的造价、耗时、需要的材料（含你现有多少）、还差什么、下一级有什么效果。建筑与作物改用 genesis_info 单条查。',
-    tags: ['read'],
-    parameters: RECIPES_PARAMETERS,
-  },
-  {
     name: 'genesis_look',
     description:
       '看「此刻、这里」：脚下群系/海拔/气温、太阳与昼夜、近处 5×5 地形、200 km 内的站点与建筑（含在建）、天上能看见什么，' +
-      '最后一句总结。和 genesis_terrain 的分工：look 回答「我眼前」，terrain 回答「某个坐标附近」。移动途中看不了。',
+      '最后一句总结。传 lat/lon/planetIndex 就改看「某个坐标附近」的那片格子（远处天体要先装【环境监测器】）。移动途中看不了。',
     tags: ['read'],
     parameters: LOOK_PARAMETERS,
   },
@@ -1063,7 +1060,7 @@ export const GENESIS_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
   {
     name: 'genesis_tools',
     description:
-      '工具总表：全部 47 个工具各一行——做什么、关键参数、一句提醒。' +
+      '工具总表：全部 41 个工具各一行——做什么、关键参数、一句提醒。' +
       '不带 query 给整张表；带 query 就只挑和它有关的几行（工具名、中文名、关键词都行）。' +
       '忘了哪个工具叫什么、参数怎么填的时候查它。',
     tags: ['read'],
@@ -1089,15 +1086,6 @@ export const GENESIS_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
     parameters: PIPE_PARAMETERS,
   },
   {
-    name: 'genesis_crops',
-    description:
-      '只看一个站点的作物：逐株/逐群报阶段、进度、健康、应激、生物量、能不能收。' +
-      '站点一次种满上百株时，比 genesis_flora 的全站清单省得多。' +
-      '不传 site 就用你脚下的站点；种植盆传 planter:<id>。',
-    tags: ['read'],
-    parameters: CROPS_PARAMETERS,
-  },
-  {
     name: 'genesis_pause',
     description:
       '暂停或继续游戏时间：暂停后母星时停住，作物、施工、航行、事件全都冻结，' +
@@ -1107,7 +1095,23 @@ export const GENESIS_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
     tags: ['write'],
     parameters: PAUSE_PARAMETERS,
   },
+  {
+    name: 'genesis_notebook',
+    description:
+      '你自己的一本小笔记：记操作要点、踩过的坑、下次要注意的事。没有记忆库也能靠它接上趟。' +
+      '不传参数 = 看笔记（最近的在前）；text = 追加一条（≤300 字，最多留 40 条，新的挤掉旧的）；' +
+      'clear: true = 清空。再创世时会跟着档案带到下一颗星。',
+    tags: ['read', 'write'],
+    parameters: NOTEBOOK_PARAMETERS,
+  },
 ];
+
+/** 按名字取声明：删/并工具时不再依赖下标（下标错位在这份代码里反复出过 bug）。 */
+const declOf = (name: string): (typeof GENESIS_TOOL_DECLS)[number] => {
+  const found = GENESIS_TOOL_DECLS.find((d) => d.name === name);
+  if (!found) throw new Error(`工具声明缺失：${name}`);
+  return found;
+};
 
 export interface GenesisWorldOptions {
   cfg: GenesisConfigSection;
@@ -1157,7 +1161,7 @@ export class GenesisWorld implements World {
     const game = this.game;
     if (!system) {
       return {
-        'genesis.summary': '还没有创世。可以调 genesis_menu 看可选范围，再决定要不要 genesis_create。',
+        'genesis.summary': '还没有创世。可以不带参数调 genesis_create 看可选范围，再决定要不要创世。',
         'genesis.planets': '（还没有行星）',
         'genesis.now': '还没创世，时间还没开始。',
       };
@@ -1178,16 +1182,12 @@ export class GenesisWorld implements World {
 
   tools(): ToolDef[] {
     return [
-      this.menuTool(),
       this.createTool(),
       this.cardTool(),
-      this.terrainTool(),
       this.timeTool(),
       this.stargazeTool(),
       this.moveTool(),
       this.nameTool(),
-      this.sunTool(),
-      this.transitTool(),
       this.shopTool(),
       this.buyTool(),
       this.surveyTool(),
@@ -1195,10 +1195,8 @@ export class GenesisWorld implements World {
       this.plantTool(),
       this.floraTool(),
       this.harvestTool(),
-      this.burnTool(),
       this.installTool(),
       this.storeTool(),
-      this.recipesTool(),
       this.lookTool(),
       this.waitTool(),
       this.upgradeTool(),
@@ -1213,8 +1211,8 @@ export class GenesisWorld implements World {
       this.dutyTool(),
       this.resetTool(),
       this.infoTool(),
-    this.wonderTool(),
-    this.speedTool(),
+      this.wonderTool(),
+      this.speedTool(),
       this.transplantTool(),
       this.removeTool(),
       this.breedTool(),
@@ -1223,14 +1221,14 @@ export class GenesisWorld implements World {
       this.toolsTool(),
       this.territoryTool(),
       this.pipeTool(),
-      this.cropsTool(),
       this.pauseTool(),
+      this.notebookTool(),
     ];
   }
 
   private breedTool(): ToolDef {
     return {
-      ...GENESIS_TOOL_DECLS[36]!,
+      ...declOf('genesis_breed')!,
       handler: async (args) => {
         const ready = await this.readyState();
         if ('error' in ready) return { text: ready.error, failed: true };
@@ -1255,7 +1253,7 @@ export class GenesisWorld implements World {
 
   private fertilizeTool(): ToolDef {
     return {
-      ...GENESIS_TOOL_DECLS[37]!,
+      ...declOf('genesis_fertilize')!,
       handler: async (args) => {
         const ready = await this.readyState();
         if ('error' in ready) return { text: ready.error, failed: true };
@@ -1331,7 +1329,7 @@ export class GenesisWorld implements World {
 
   private inspectTool(): ToolDef {
     return {
-      ...GENESIS_TOOL_DECLS[38]!,
+      ...declOf('genesis_inspect')!,
       handler: async (args) => {
         const ready = await this.readyState();
         if ('error' in ready) return { text: ready.error, failed: true };
@@ -1469,6 +1467,24 @@ export class GenesisWorld implements World {
           this.game = fixedFluids.state;
           await this.saveGame();
         }
+        // 4.16.5 之前野生动物只在开局和到新行星时撒一次：旧档可能根本没有 animals 字段。
+        // 打开存档时先按种子把母星与当前位置补一批，之后由 tick 兜住最低保有量。
+        const loaded = this.game;
+        if ((loaded.animals ?? []).length === 0) {
+          const seed = `animals:${loaded.names.star}`;
+          let animals = seedAnimals(this.system, { animals: [] }, loaded.homePlanetIndex, seed);
+          if (loaded.location) {
+            animals = seedAnimals(this.system, { animals }, loaded.location.planetIndex, seed);
+          }
+          if (animals.length > 0) {
+            this.game = {
+              ...loaded,
+              animals,
+              lastAnimalSpawnHomeHours: nowPlanetHours(loaded, this.now()),
+            };
+            await this.saveGame();
+          }
+        }
       }
     } catch (error) {
       // 不要静默吞掉：面板上要能看出「是没创世，还是存档坏了」。
@@ -1547,7 +1563,7 @@ export class GenesisWorld implements World {
   private async readyState(): Promise<{ system: StarSystem; game: GameState } | { error: string }> {
     await this.sync();
     const system = this.system;
-    if (!system) return { error: '还没有创世。先看 genesis_menu，再决定要不要 genesis_create。' };
+    if (!system) return { error: '还没有创世。先不带参数调 genesis_create 看菜单，再决定要不要创世。' };
     const game = this.game;
     if (!game) return { error: '这个存档是旧版本（还没有时间轴），请 genesis_reset 之后重新创世。' };
     return { system, game };
@@ -2150,7 +2166,7 @@ export class GenesisWorld implements World {
     return { text: bought.text, state: await this.panelState() };
   }
 
-  /** 面板「测地形」：和 genesis_terrain 同一条路，参数缺省就用脚下。 */
+  /** 面板「测地形」：和 genesis_look 的坐标模式同一条路，参数缺省就用脚下。 */
   private async terrainFromPanel(rawPlanet: unknown, rawLat: unknown, rawLon: unknown): Promise<{ text: string }> {
     await this.sync();
     const system = await this.readSystem();
@@ -2159,7 +2175,7 @@ export class GenesisWorld implements World {
     if (typeof rawPlanet === 'number') args.planetIndex = rawPlanet;
     if (typeof rawLat === 'number') args.lat = rawLat;
     if (typeof rawLon === 'number') args.lon = rawLon;
-    const handler = this.tools().find((tool) => tool.name === 'genesis_terrain')!.handler;
+    const handler = this.tools().find((tool) => tool.name === 'genesis_look')!.handler;
     const outcome = await handler(args, {} as never);
     return { text: typeof outcome === 'string' ? outcome : outcome.text };
   }
@@ -2254,6 +2270,7 @@ export class GenesisWorld implements World {
           seedBags: after.seedBags,
           people: profile.people,
           samples: after.samples,
+          notebook: after.notebook,
         },
       },
       this.now(),
@@ -2540,6 +2557,8 @@ export class GenesisWorld implements World {
       locked: system === null,
       loadError: this.loadError,
       recentEvents: this.recentEvents.slice(-8).map((event) => ({ id: event.id, text: event.text })),
+      /** 工作笔记（面板概况页显示最近几条；完整列表用 genesis_notebook）。 */
+      notebook: game ? (game.notebook ?? []).slice(-5).map((n) => ({ at: n.at, text: n.text })) : [],
       card: system && game ? this.monitoredReport(system, game) : null,
       planets,
       bodies,
@@ -2631,6 +2650,8 @@ export class GenesisWorld implements World {
                 : null;
               return {
                 key: s.key,
+                name: s.name,
+                notes: (s.notes ?? []).slice(-3).map((n) => ({ at: n.at, text: n.text })),
                 kind: s.kind === 'water' ? '水边湿地' : '旱地',
                 plants: plants.length,
                 ripe: plants.filter((p) => p.stage === 'ripe').length,
@@ -3179,23 +3200,19 @@ export class GenesisWorld implements World {
     return text;
   }
 
-  private menuTool(): ToolDef {
-    return {
-      ...GENESIS_TOOL_DECLS[0]!,
-      handler: async () => {
-        const system = await this.readSystem();
-        const status = system
-          ? `已经有存档（#${system.specHash}），创世已锁定；要重选只能 genesis_reset。`
-          : '还没有存档，可以创世。';
-        return `${describeGenesisMenu()}\n\n${status}`;
-      },
-    };
-  }
-
   private createTool(): ToolDef {
     return {
-      ...GENESIS_TOOL_DECLS[1]!,
+      ...declOf('genesis_create')!,
       handler: async (args) => {
+        const wantsMenu =
+          args.seed === undefined && args.starMass === undefined && args.starName === undefined && args.homeName === undefined;
+        if (wantsMenu) {
+          const system = await this.readSystem();
+          const status = system
+            ? `已经有存档（#${system.specHash}），创世已锁定；要重选只能 genesis_reset。`
+            : '还没有存档，可以创世。';
+          return `${describeGenesisMenu()}\n\n${status}`;
+        }
         const starName = String(args.starName ?? '').trim();
         const homeName = String(args.homeName ?? '').trim();
         if (!starName || !homeName) {
@@ -3247,11 +3264,13 @@ export class GenesisWorld implements World {
 
   private cardTool(): ToolDef {
     return {
-      ...GENESIS_TOOL_DECLS[2]!,
+      ...declOf('genesis_card')!,
       handler: async () => {
         const ready = await this.readyState();
         if ('error' in ready) return { text: ready.error, failed: true };
-        return this.monitoredReport(ready.system, ready.game);
+        const where = transitLabel(ready.system, ready.game);
+        const head = where ? `你在${where}。\n\n` : '';
+        return head + this.monitoredReport(ready.system, ready.game);
       },
     };
   }
@@ -3306,53 +3325,21 @@ export class GenesisWorld implements World {
     return lines.join('\n');
   }
 
-  private terrainTool(): ToolDef {
-    return {
-      ...GENESIS_TOOL_DECLS[3]!,
-      handler: async (args) => {
-        const ready = await this.readyState();
-        if ('error' in ready) return { text: ready.error, failed: true };
-        const { system, game } = ready;
-        const note = this.transitNote(game);
-        if (note) return `${this.transitHead(game)}\n\n${this.departureEnvironment(system, game)}`;
-        const loc = game.location;
-        if (!loc) return { text: '还不知道自己在哪。', failed: true };
-        const planetArg = args.planetIndex;
-        const moonArg = args.moonIndex;
-        const looking = planetArg !== undefined && planetArg !== null && String(planetArg) !== '';
-        const key = looking
-          ? `p${Number(planetArg)}${moonArg !== undefined && moonArg !== null && String(moonArg) !== '' ? `-m${Number(moonArg)}` : ''}`
-          : bodyKeyOf(loc);
-        const lat = args.lat !== undefined && args.lat !== null ? Number(args.lat) : looking ? 0 : loc.latDeg;
-        const lon = args.lon !== undefined && args.lon !== null ? Number(args.lon) : looking ? 0 : loc.lonDeg;
-        // 只有脚下这块地、和装了【环境监测器】的天体看得到——远处的东西不靠猜。
-        const here = bodyKeyOf(loc);
-        if (key !== here && !(game.monitors ?? []).includes(key)) {
-          return {
-            text: `这里没有【环境监测器】，你也还不在${displayName(game, key)}——看不到那片地形。先到那儿，或者在已监测的天体上看。`,
-            failed: true,
-          };
-        }
-        let body: TerrainBody;
-        try {
-          body = this.resolveBody(system, key, game);
-        } catch (error) {
-          return { text: error instanceof Error ? error.message : String(error), failed: true };
-        }
-        const radiusKm = this.opts.cfg.viewBaseKm * planetVisibility(body.atmosphere);
-        return terrainPatchText(terrainPatch(body, lat, lon, radiusKm));
-      },
-    };
-  }
-
   private timeTool(): ToolDef {
     return {
-      ...GENESIS_TOOL_DECLS[4]!,
+      ...declOf('genesis_time')!,
       handler: async () => {
         const ready = await this.readyState();
         if ('error' in ready) return ready.error;
         const paused = isTimePaused(ready.game) ? '\n时间已暂停：母星时不走，要恢复用 genesis_pause { run: true }。' : '';
-        return `${this.timeLine(ready.game)}\n${this.energyLine(ready.game)}${paused}`;
+        const loc = ready.game.location;
+        let sun = '';
+        if (loc && !ready.game.transit) {
+          const at = sunAt(ready.system, ready.game, this.now(), loc.latDeg, loc.lonDeg);
+          sun = `\n太阳：高度角 ${at.altitudeDeg.toFixed(1)}°，方位角 ${at.azimuthDeg.toFixed(1)}°，` +
+            `当地太阳时 ${at.localSolarHours.toFixed(2)} 点，${at.isDay ? '白天' : '夜里'}。`;
+        }
+        return `${this.timeLine(ready.game)}\n${this.energyLine(ready.game)}${sun}${paused}`;
       },
     };
   }
@@ -3397,7 +3384,7 @@ export class GenesisWorld implements World {
 
   private stargazeTool(): ToolDef {
     return {
-      ...GENESIS_TOOL_DECLS[5]!,
+      ...declOf('genesis_stargaze')!,
       handler: async () => {
         const ready = await this.readyState();
         if ('error' in ready) return { text: ready.error, failed: true };
@@ -3422,7 +3409,7 @@ export class GenesisWorld implements World {
 
   private moveTool(): ToolDef {
     return {
-      ...GENESIS_TOOL_DECLS[6]!,
+      ...declOf('genesis_move')!,
       handler: async (args) => {
         const ready = await this.readyState();
         if ('error' in ready) return { text: ready.error, failed: true };
@@ -3462,14 +3449,45 @@ export class GenesisWorld implements World {
 
   private nameTool(): ToolDef {
     return {
-      ...GENESIS_TOOL_DECLS[7]!,
+      ...declOf('genesis_name')!,
       handler: async (args) => {
         const ready = await this.readyState();
         if ('error' in ready) return { text: ready.error, failed: true };
         const { system, game } = ready;
         const note = this.transitNote(game);
-        if (note) return note;
+        // 站点改名 / 记备忘：给了 site 就只走这条路，不再碰天体名。
+        const siteArg = String(args.site ?? '').trim();
+        if (siteArg || args.note !== undefined || args.clear === true) {
+          const siteKey = siteArg || (this.currentSiteKey(game) ?? '');
+          if (!siteKey) return { text: '你脚下没有站点；用 site 指定一个（genesis_flora 能列出全部站点）。', failed: true };
+          try {
+            let next = game;
+            const done: string[] = [];
+            if (args.clear === true) {
+              next = clearSiteNotes(next, siteKey);
+              done.push('备忘已清空');
+            }
+            if (typeof args.name === 'string') {
+              const renamed = renameSite(next, siteKey, args.name);
+              next = renamed.state;
+              done.push(renamed.name ? `这里从此叫「${renamed.name}」` : '名字已清掉');
+            }
+            if (typeof args.note === 'string') {
+              const noted = noteSite(next, siteKey, args.note, timeText(game, this.now()));
+              next = noted.state;
+              done.push(`记下一条备忘（共 ${noted.count}/${SITE_NOTE_LIMIT} 条）`);
+            }
+            if (done.length === 0) return { text: '要改名字就传 name，要记备忘就传 note，要清空就传 clear: true。', failed: true };
+            this.game = next;
+            await this.saveGame();
+            return `${done.join('；')}——${siteKey}${next.sites.find((s) => s.key === siteKey)?.name ? `【${next.sites.find((s) => s.key === siteKey)!.name}】` : ''}。`;
+          } catch (error) {
+            return { text: error instanceof Error ? error.message : String(error), failed: true };
+          }
+        }
         const target = String(args.target ?? '').trim() || (game.location ? bodyKeyOf(game.location) : '');
+        if (note) return note;
+        if (args.name === undefined) return { text: '给谁起名？不传 site 就是给脚下天体起名，要传 name。', failed: true };
         try {
           const result = nameBody(game, system, target, String(args.name ?? ''));
           this.game = result.state;
@@ -3487,7 +3505,7 @@ export class GenesisWorld implements World {
 
   private installTool(): ToolDef {
     return {
-      ...GENESIS_TOOL_DECLS[18]!,
+      ...declOf('genesis_install')!,
       handler: async (args) => {
         const ready = await this.readyState();
         if ('error' in ready) return { text: ready.error, failed: true };
@@ -3513,7 +3531,7 @@ export class GenesisWorld implements World {
             const next = deployCounter(system, game, this.now());
             this.game = next;
             await this.saveGame();
-            return `装上了【凌日计数器】：花费 1,000,000 kJ，过去 0.1 母星时。现在 genesis_transit 能告诉你脚下是第几颗行星。\n${this.energyLine(next)}`;
+            return `装上了【凌日计数器】：花费 1,000,000 kJ，过去 0.1 母星时。现在 genesis_card 会顺带告诉你脚下是第几颗行星。\n${this.energyLine(next)}`;
           }
           if (id === 'sail') {
             const next = deploySail(system, game, this.now());
@@ -3620,39 +3638,6 @@ export class GenesisWorld implements World {
     };
   }
 
-  private sunTool(): ToolDef {
-    return {
-      ...GENESIS_TOOL_DECLS[8]!,
-      handler: async () => {
-        const ready = await this.readyState();
-        if ('error' in ready) return { text: ready.error, failed: true };
-        const { system, game } = ready;
-        const note = this.transitNote(game);
-        if (note) return note;
-        const loc = game.location;
-        if (!loc) return { text: '还不知道自己在哪。', failed: true };
-        const sun = sunAt(system, game, this.now(), loc.latDeg, loc.lonDeg);
-        return `太阳：高度角 ${sun.altitudeDeg.toFixed(1)}°，方位角 ${sun.azimuthDeg.toFixed(1)}°，` +
-          `当地太阳时 ${sun.localSolarHours.toFixed(2)} 点，${sun.isDay ? '白天' : '夜里'}。\n` +
-          `（0 时是开局那个经纬度的午夜；换到别处或换颗星以后，0 时不一定还是午夜——判断昼夜看这里的太阳高度角。）`;
-      },
-    };
-  }
-
-  private transitTool(): ToolDef {
-    return {
-      ...GENESIS_TOOL_DECLS[9]!,
-      handler: async () => {
-        const ready = await this.readyState();
-        if ('error' in ready) return { text: ready.error, failed: true };
-        const { system, game } = ready;
-        const label = transitLabel(system, game);
-        if (!label) return '未安装凌日计数器。';
-        return `你在${label}。`;
-      },
-    };
-  }
-
   /** 当前脚下最近的站点（没有就 null）。 */
   /**
    * 脚下这座站点：只认当前所在的那一格（5° × 5° ≈ 555 km）。
@@ -3708,7 +3693,10 @@ export class GenesisWorld implements World {
     for (const site of sites) {
       const plants = game.plants[site.key] ?? [];
       const ripe = plants.filter((p) => p.stage === 'ripe').length;
-      lines.push(`【${site.key}】${site.kind === 'water' ? '水边湿地' : '旱地'}，${plants.length} 株/群（可收 ${ripe}）`);
+      const label = site.name ? `${site.name}（${site.key}）` : site.key;
+      lines.push(`【${label}】${site.kind === 'water' ? '水边湿地' : '旱地'}，${plants.length} 株/群（可收 ${ripe}）`);
+      const lastNote = site.notes?.[site.notes.length - 1];
+      if (lastNote) lines.push(`  记着：${lastNote.at} ${lastNote.text}`);
       for (const plant of plants) {
         const spec = SPECIES[plant.species];
         lines.push(
@@ -3761,7 +3749,7 @@ export class GenesisWorld implements World {
 
   private shopTool(): ToolDef {
     return {
-      ...GENESIS_TOOL_DECLS[10]!,
+      ...declOf('genesis_shop')!,
       handler: async (args) => {
         const ready = await this.readyState();
         if ('error' in ready) return { text: ready.error, failed: true };
@@ -3784,7 +3772,7 @@ export class GenesisWorld implements World {
 
   private buyTool(): ToolDef {
     return {
-      ...GENESIS_TOOL_DECLS[11]!,
+      ...declOf('genesis_buy')!,
       handler: async (args) => {
         const ready = await this.readyState();
         if ('error' in ready) return { text: ready.error, failed: true };
@@ -3865,7 +3853,7 @@ export class GenesisWorld implements World {
 
   private surveyTool(): ToolDef {
     return {
-      ...GENESIS_TOOL_DECLS[12]!,
+      ...declOf('genesis_survey')!,
       handler: async (args) => {
         const ready = await this.readyState();
         if ('error' in ready) return { text: ready.error, failed: true };
@@ -3889,7 +3877,7 @@ export class GenesisWorld implements World {
 
   private siteTool(): ToolDef {
     return {
-      ...GENESIS_TOOL_DECLS[13]!,
+      ...declOf('genesis_site')!,
       handler: async (args) => {
         const ready = await this.readyState();
         if ('error' in ready) return { text: ready.error, failed: true };
@@ -3914,7 +3902,7 @@ export class GenesisWorld implements World {
 
   private plantTool(): ToolDef {
     return {
-      ...GENESIS_TOOL_DECLS[14]!,
+      ...declOf('genesis_plant')!,
       handler: async (args) => {
         const ready = await this.readyState();
         if ('error' in ready) return { text: ready.error, failed: true };
@@ -3939,7 +3927,7 @@ export class GenesisWorld implements World {
 
   private floraTool(): ToolDef {
     return {
-      ...GENESIS_TOOL_DECLS[15]!,
+      ...declOf('genesis_flora')!,
       handler: async (args) => {
         const ready = await this.readyState();
         if ('error' in ready) return { text: ready.error, failed: true };
@@ -3953,7 +3941,7 @@ export class GenesisWorld implements World {
 
   private harvestTool(): ToolDef {
     return {
-      ...GENESIS_TOOL_DECLS[16]!,
+      ...declOf('genesis_harvest')!,
       handler: async (args) => {
         const ready = await this.readyState();
         if ('error' in ready) return { text: ready.error, failed: true };
@@ -3973,19 +3961,6 @@ export class GenesisWorld implements World {
         } catch (error) {
           return { text: error instanceof Error ? error.message : String(error), failed: true };
         }
-      },
-    };
-  }
-
-  private burnTool(): ToolDef {
-    return {
-      ...GENESIS_TOOL_DECLS[17]!,
-      handler: async () => {
-        return {
-          text:
-            '背包里不能直接烧生物质了——燃料得喂给【火力发电站】：先 genesis_install 传 id: "fire" 建一座（8,000 kJ + 1 份钨），再把生物质、纤维、木炭或干粮放进它的燃料仓，它每母星时烧 40 kg、灰进自带灰仓。',
-          failed: true,
-        };
       },
     };
   }
@@ -4096,7 +4071,7 @@ export class GenesisWorld implements World {
   /** 仓库/火箭：存、取、拆、以及一张总览。 */
   private storeTool(): ToolDef {
     return {
-      ...GENESIS_TOOL_DECLS[19]!,
+      ...declOf('genesis_store')!,
       handler: async (args) => {
         const ready = await this.readyState();
         if ('error' in ready) return { text: ready.error, failed: true };
@@ -4255,55 +4230,78 @@ export class GenesisWorld implements World {
   }
 
   /** 升级与维修的材料表：建筑/作物用 genesis_info 单条查，这里只管「船上那些设备要什么」。 */
-  private recipesTool(): ToolDef {
-    return {
-      ...GENESIS_TOOL_DECLS[20]!,
-      handler: async () => {
-        const ready = await this.readyState();
-        if ('error' in ready) {
-          return { text: '还没有创世：先 genesis_create，升级材料要按这一局的等级算。', failed: true };
-        }
-        await this.sync();
-        const cards = ((this.upgradeState() as { cards: unknown[] }).cards ?? []) as Array<{
-          id: string;
-          label: string;
-          status: string;
-          costKj: number;
-          buildHours: number;
-          materials: Array<{ name: string; needKg: number; haveKg: number }>;
-          canRepair: boolean;
-          blockers: string[];
-          level?: number;
-          maxLevel?: number;
-          benefits?: string;
-        }>;
-        const lines = ['升级与维修（造价 · 耗时 · 材料；括号里是「现有」）：'];
-        for (const card of cards) {
-          const level = card.level !== undefined && card.maxLevel !== undefined ? ` · lv ${card.level}/${card.maxLevel}` : '';
-          const price = card.status === 'maxed' ? '已满级' : `${card.costKj.toLocaleString('en-US')} kJ · ${card.buildHours} 母星时`;
-          lines.push(`- ${card.label}（id: "${card.id}"）${level}：${price}`);
-          const mats = card.materials
-            .map((m) => `${m.name} ${m.needKg}${m.needKg > m.haveKg ? `（现有 ${m.haveKg}）` : ''}`)
-            .join(' · ');
-          if (mats) lines.push(`    材料：${mats}`);
-          if (!card.canRepair && card.blockers.length > 0) lines.push(`    还差：${card.blockers.join('；')}`);
-          if (card.benefits) lines.push(`    效果：${card.benefits}`);
-        }
-        lines.push('', '开工用 genesis_upgrade { id }。建筑造价与作物参数用 genesis_info 单条查（例：genesis_info { query: "温室" }）。');
-        return { text: lines.join('\n') };
-      },
-    };
+  /** 升级与维修总表（由 genesis_upgrade 不带 id 时调用）。 */
+  private recipeTableText(): string {
+    const cards = ((this.upgradeState() as { cards: unknown[] }).cards ?? []) as Array<{
+      id: string;
+      label: string;
+      status: string;
+      costKj: number;
+      buildHours: number;
+      materials: Array<{ name: string; needKg: number; haveKg: number }>;
+      canRepair: boolean;
+      blockers: string[];
+      level?: number;
+      maxLevel?: number;
+      benefits?: string;
+    }>;
+    const lines = ['升级与维修（造价 · 耗时 · 材料；括号里是「现有」）：'];
+    for (const card of cards) {
+      const level = card.level !== undefined && card.maxLevel !== undefined ? ` · lv ${card.level}/${card.maxLevel}` : '';
+      const price = card.status === 'maxed' ? '已满级' : `${card.costKj.toLocaleString('en-US')} kJ · ${card.buildHours} 母星时`;
+      lines.push(`- ${card.label}（id: "${card.id}"）${level}：${price}`);
+      const mats = card.materials
+        .map((m) => `${m.name} ${m.needKg}${m.needKg > m.haveKg ? `（现有 ${m.haveKg}）` : ''}`)
+        .join(' · ');
+      if (mats) lines.push(`    材料：${mats}`);
+      if (!card.canRepair && card.blockers.length > 0) lines.push(`    还差：${card.blockers.join('；')}`);
+      if (card.benefits) lines.push(`    效果：${card.benefits}`);
+    }
+    lines.push('', '开工用 genesis_upgrade { id }。建筑造价与作物参数用 genesis_info 单条查（例：genesis_info { query: "温室" }）。');
+    return lines.join('\n');
   }
+
   /** 此刻、这里，一段话。 */
   private lookTool(): ToolDef {
     return {
-      ...GENESIS_TOOL_DECLS[21]!,
-      handler: async () => {
+      ...declOf('genesis_look')!,
+      handler: async (args) => {
         const ready = await this.readyState();
         if ('error' in ready) return { text: ready.error, failed: true };
+        const { system, game } = ready;
+        const planetArg = args.planetIndex;
+        const moonArg = args.moonIndex;
+        const looking = planetArg !== undefined && planetArg !== null && String(planetArg) !== '';
+        const wantsPatch = looking || args.lat !== undefined || args.lon !== undefined;
+        if (wantsPatch) {
+          // 看某一小片格子（不传坐标就是脚下这一片）：远处要看得到，得有【环境监测器】。
+          if (game.transit) return { text: this.transitNote(game) ?? '移动途中看不到环境。', failed: true };
+          const loc = game.location;
+          if (!loc) return { text: '还不知道自己在哪。', failed: true };
+          const key = looking
+            ? `p${Number(planetArg)}${moonArg !== undefined && moonArg !== null && String(moonArg) !== '' ? `-m${Number(moonArg)}` : ''}`
+            : bodyKeyOf(loc);
+          const lat = args.lat !== undefined && args.lat !== null ? Number(args.lat) : looking ? 0 : loc.latDeg;
+          const lon = args.lon !== undefined && args.lon !== null ? Number(args.lon) : looking ? 0 : loc.lonDeg;
+          const here = bodyKeyOf(loc);
+          if (key !== here && !(game.monitors ?? []).includes(key)) {
+            return {
+              text: `这里没有【环境监测器】，你也还不在${displayName(game, key)}——看不到那片地形。先到那儿，或者在已监测的天体上看。`,
+              failed: true,
+            };
+          }
+          let body: TerrainBody;
+          try {
+            body = this.resolveBody(system, key, game);
+          } catch (error) {
+            return { text: error instanceof Error ? error.message : String(error), failed: true };
+          }
+          const radiusKm = this.opts.cfg.viewBaseKm * planetVisibility(body.atmosphere);
+          return terrainPatchText(terrainPatch(body, lat, lon, radiusKm));
+        }
         try {
           this.game = ready.game;
-          return this.withWildlife(ready.system, lookAround(ready.system, ready.game, this.now()).text);
+          return this.withWildlife(system, lookAround(system, ready.game, this.now()).text);
         } catch (error) {
           return { text: errorText(error), failed: true };
         }
@@ -4314,7 +4312,7 @@ export class GenesisWorld implements World {
   /** 原地等：按 1 母星时步进，事件逐条收。 */
   private waitTool(): ToolDef {
     return {
-      ...GENESIS_TOOL_DECLS[22]!,
+      ...declOf('genesis_wait')!,
       handler: async (args) => {
         const ready = await this.readyState();
         if ('error' in ready) return { text: ready.error, failed: true };
@@ -4352,12 +4350,12 @@ export class GenesisWorld implements World {
   /** 船上的升级：列清单，或修机动核心 / 射电望远镜阵列。 */
   private upgradeTool(): ToolDef {
     return {
-      ...GENESIS_TOOL_DECLS[23]!,
+      ...declOf('genesis_upgrade')!,
       handler: async (args) => {
         const ready = await this.readyState();
         if ('error' in ready) return { text: ready.error, failed: true };
         const id = typeof args.id === 'string' ? args.id : '';
-        if (!id) return this.upgradeListText(ready.game);
+        if (!id) return `${this.upgradeListText(ready.game)}\n\n${this.recipeTableText()}`;
         try {
           const result =
             id === 'mobility_core'
@@ -4783,7 +4781,7 @@ export class GenesisWorld implements World {
 
   private guideTool(): ToolDef {
     return {
-      ...GENESIS_TOOL_DECLS[24]!,
+      ...declOf('genesis_guide')!,
       handler: async (args) => {
         const topic = typeof args.topic === 'string' && args.topic.trim() !== '' ? args.topic.trim() : undefined;
         try {
@@ -4797,7 +4795,7 @@ export class GenesisWorld implements World {
 
   private speedTool(): ToolDef {
     return {
-      ...GENESIS_TOOL_DECLS[40]!,
+      ...declOf('genesis_speed')!,
       handler: async (args: Record<string, unknown>): Promise<{ text: string }> => {
         await this.sync();
         if (!this.game) return { text: '还没有创世：先 genesis_create。' };
@@ -4880,7 +4878,7 @@ export class GenesisWorld implements World {
 
   private wonderTool(): ToolDef {
     return {
-      ...GENESIS_TOOL_DECLS[41]!,
+      ...declOf('genesis_wonder')!,
       handler: async (args: Record<string, unknown>): Promise<{ text: string; failed?: true }> => {
         await this.sync();
         if (!this.game) return { text: '还没有创世：先 genesis_create。' };
@@ -4898,7 +4896,7 @@ export class GenesisWorld implements World {
 
   private infoTool(): ToolDef {
     return {
-      ...GENESIS_TOOL_DECLS[34]!,
+      ...declOf('genesis_info')!,
       handler: async (args) => {
         const query = typeof args.query === 'string' ? args.query : '';
         try {
@@ -4912,7 +4910,7 @@ export class GenesisWorld implements World {
 
   private toolsTool(): ToolDef {
     return {
-      ...GENESIS_TOOL_DECLS[42]!,
+      ...declOf('genesis_tools')!,
       handler: async (args) => {
         const query = typeof args.query === 'string' && args.query.trim() !== '' ? args.query.trim() : undefined;
         try {
@@ -4927,7 +4925,7 @@ export class GenesisWorld implements World {
   /** 划领地：不传经纬度就按脚下的位置来。 */
   private territoryTool(): ToolDef {
     return {
-      ...GENESIS_TOOL_DECLS[43]!,
+      ...declOf('genesis_territory')!,
       handler: async (args) => {
         const ready = await this.readyState();
         if ('error' in ready) return { text: ready.error, failed: true };
@@ -4961,7 +4959,7 @@ export class GenesisWorld implements World {
   /** 接/拆管路：不传 from 就列出所有出口与状态。 */
   private pipeTool(): ToolDef {
     return {
-      ...GENESIS_TOOL_DECLS[44]!,
+      ...declOf('genesis_pipe')!,
       handler: async (args) => {
         const ready = await this.readyState();
         if ('error' in ready) return { text: ready.error, failed: true };
@@ -5000,41 +4998,10 @@ export class GenesisWorld implements World {
   }
 
   /** 只看一个站点的作物：站点种满时，比全站清单省得多。 */
-  private cropsTool(): ToolDef {
-    return {
-      ...GENESIS_TOOL_DECLS[45]!,
-      handler: async (args) => {
-        const ready = await this.readyState();
-        if ('error' in ready) return { text: ready.error, failed: true };
-        const { game } = ready;
-        const asked = typeof args.site === 'string' ? args.site.trim() : '';
-        let siteKey: string;
-        if (asked) {
-          if (!this.isKnownPlantSite(game, asked)) return { text: `没有这个站点：${asked}`, failed: true };
-          siteKey = asked;
-        } else {
-          const here = this.currentSiteKey(game);
-          if (!here) {
-            const keys = game.sites.map((s) => s.key);
-            return {
-              text:
-                keys.length === 0
-                  ? '还没有站点。先走到一块陆地上用 genesis_site 建一座，再 genesis_plant 种下去。'
-                  : `你脚下没有站点。传 site 指定一个：${keys.join('、')}（genesis_flora 能看全部）。`,
-              failed: true,
-            };
-          }
-          siteKey = here;
-        }
-        return this.cropsLines(game, siteKey);
-      },
-    };
-  }
-
   /** 暂停/继续：模型忙别的事情时先把时间冻住，免得游戏事件把人叫回来。 */
   private pauseTool(): ToolDef {
     return {
-      ...GENESIS_TOOL_DECLS[46]!,
+      ...declOf('genesis_pause')!,
       handler: async (args) => {
         const ready = await this.readyState();
         if ('error' in ready) return { text: ready.error, failed: true };
@@ -5058,6 +5025,31 @@ export class GenesisWorld implements World {
     };
   }
 
+  /** 工作笔记：模型自己记操作要点与教训，换会话也能接上。 */
+  private notebookTool(): ToolDef {
+    return {
+      ...declOf('genesis_notebook')!,
+      handler: async (args) => {
+        const ready = await this.readyState();
+        if ('error' in ready) return { text: ready.error, failed: true };
+        const game = this.game as GameState;
+        if (args.clear === true) {
+          if ((game.notebook ?? []).length === 0) return { text: '笔记本来就是空的。' };
+          this.game = clearNotebook(game);
+          await this.saveGame();
+          return { text: '工作笔记已清空。' };
+        }
+        if (typeof args.text === 'string' && args.text.trim()) {
+          const noted = addNotebookEntry(game, args.text, timeText(game, this.now()));
+          this.game = noted.state;
+          await this.saveGame();
+          return { text: `记下了（第 ${noted.count}/${NOTEBOOK_LIMIT} 条）。要看全部用 genesis_notebook。` };
+        }
+        return { text: notebookText(game) };
+      },
+    };
+  }
+
   private isKnownPlantSite(game: GameState, key: string): boolean {
     if (key.startsWith('planter:')) {
       const id = key.slice('planter:'.length);
@@ -5067,47 +5059,18 @@ export class GenesisWorld implements World {
   }
 
   /** 单站点作物清单：逐株报状态，并给「下一步用哪个工具」。 */
-  private cropsLines(game: GameState, siteKey: string): string {
-    const label = siteKey.startsWith('planter:') ? `种植盆 ${siteKey.slice('planter:'.length)}` : siteKey;
-    const plants = game.plants[siteKey] ?? [];
-    if (plants.length === 0) {
-      return `【${label}】还没有作物。用 genesis_plant 种一袋种子（一袋 5 粒/5 群），种子袋在 genesis_flora 里看。`;
-    }
-    const ripe = plants.filter((p) => p.stage === 'ripe').length;
-    const stressed = plants.filter((p) => p.stress).length;
-    const dead = plants.filter((p) => p.stage === 'withering' || p.health < REMOVE_MIN_HEALTH).length;
-    const head =
-      `【${label}】${plants.length} 株/群 · 可收 ${ripe}` +
-      `${stressed > 0 ? ` · 应激 ${stressed}` : ''}${dead > 0 ? ` · 枯死/待拔 ${dead}` : ''}`;
-    const rows = plants.map((plant) => {
-      const spec = SPECIES[plant.species];
-      const stage =
-        plant.stage === 'ripe' ? '结实' : plant.stage === 'vegetative' ? '生长' : plant.stage === 'withering' ? '枯死' : '种子';
-      return (
-        `  ${plant.id} · ${spec.name} · ${stage} ${(plant.progress * 100).toFixed(0)}%` +
-        ` · 健康 ${plant.health}${plant.stress ? '（应激）' : ''} · ${plant.biomassKg} kg` +
-        `${plant.stage === 'ripe' ? ' · 能收了' : ''}`
-      );
-    });
-    return [
-      head,
-      ...rows,
-      '收：genesis_harvest { plant: "<id>" }；看详情：genesis_inspect { plant: "<id>" }；留种：genesis_breed；移栽/拔掉：genesis_transplant / genesis_remove。',
-    ].join('\n');
-  }
-
   private transplantTool(): ToolDef {
-    return this.uprootTool('transplant', 35);
+    return this.uprootTool('transplant');
   }
 
   private removeTool(): ToolDef {
-    return this.uprootTool('remove', 39);
+    return this.uprootTool('remove');
   }
 
   /** 移栽与拔除共用一套「找株 → 动手 → 存盘」；区别只在引擎函数。 */
-  private uprootTool(kind: 'transplant' | 'remove', index: number): ToolDef {
+  private uprootTool(kind: 'transplant' | 'remove'): ToolDef {
     return {
-      ...GENESIS_TOOL_DECLS[index]!,
+      ...declOf(`genesis_${kind}`)!,
       handler: async (args) => {
         const ready = await this.readyState();
         if ('error' in ready) return { text: ready.error, failed: true };
@@ -5135,7 +5098,7 @@ export class GenesisWorld implements World {
 
   private protocolTool(): ToolDef {
     return {
-      ...GENESIS_TOOL_DECLS[25]!,
+      ...declOf('genesis_protocol')!,
       handler: async () => {
         const ready = await this.readyState();
         if ('error' in ready) return { text: ready.error, failed: true };
@@ -5147,7 +5110,7 @@ export class GenesisWorld implements World {
 
   private ordersTool(): ToolDef {
     return {
-      ...GENESIS_TOOL_DECLS[26]!,
+      ...declOf('genesis_orders')!,
       handler: async (args) => {
         const ready = await this.readyState();
         if ('error' in ready) return { text: ready.error, failed: true };
@@ -5173,7 +5136,7 @@ export class GenesisWorld implements World {
 
   private mutateTool(): ToolDef {
     return {
-      ...GENESIS_TOOL_DECLS[27]!,
+      ...declOf('genesis_mutate')!,
       handler: async (args) => {
         const ready = await this.readyState();
         if ('error' in ready) return { text: ready.error, failed: true };
@@ -5193,7 +5156,7 @@ export class GenesisWorld implements World {
 
   private wakeTool(): ToolDef {
     return {
-      ...GENESIS_TOOL_DECLS[28]!,
+      ...declOf('genesis_wake')!,
       handler: async (args) => {
         const ready = await this.readyState();
         if ('error' in ready) return { text: ready.error, failed: true };
@@ -5214,7 +5177,7 @@ export class GenesisWorld implements World {
 
   private veinsTool(): ToolDef {
     return {
-      ...GENESIS_TOOL_DECLS[29]!,
+      ...declOf('genesis_veins')!,
       handler: async () => {
         const ready = await this.readyState();
         if ('error' in ready) return { text: ready.error, failed: true };
@@ -5233,7 +5196,7 @@ export class GenesisWorld implements World {
 
   private routeTool(): ToolDef {
     return {
-      ...GENESIS_TOOL_DECLS[30]!,
+      ...declOf('genesis_route')!,
       handler: async (args) => {
         const ready = await this.readyState();
         if ('error' in ready) return { text: ready.error, failed: true };
@@ -5275,7 +5238,7 @@ export class GenesisWorld implements World {
 
   private linkTool(): ToolDef {
     return {
-      ...GENESIS_TOOL_DECLS[31]!,
+      ...declOf('genesis_link')!,
       handler: async (args) => {
         const ready = await this.readyState();
         if ('error' in ready) return { text: ready.error, failed: true };
@@ -5306,7 +5269,7 @@ export class GenesisWorld implements World {
 
   private dutyTool(): ToolDef {
     return {
-      ...GENESIS_TOOL_DECLS[32]!,
+      ...declOf('genesis_duty')!,
       handler: async (args) => {
         const ready = await this.readyState();
         if ('error' in ready) return { text: ready.error, failed: true };
@@ -5335,7 +5298,7 @@ export class GenesisWorld implements World {
 
   private resetTool(): ToolDef {
     return {
-      ...GENESIS_TOOL_DECLS[33]!,
+      ...declOf('genesis_reset')!,
       handler: async (args) => {
         if (String(args.confirm ?? '') !== 'DELETE') {
           return { text: '要删档重开请传 confirm: "DELETE"。', failed: true };

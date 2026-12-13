@@ -129,12 +129,15 @@ const BUILDING_NOTES: Record<string, Note> = {
   sealer: {
     about: '一台容器 + 加工机：生物质压成干粮、氧气装瓶、液氨装罐；它自己存 200 kg 料与成品。',
     usage: '`genesis_install { id: "sealer" }`（60,000 kJ + 1 钨），用 `genesis_store { action: "deposit", building: "<它的 id>" }` 把生物质/氧气/液氨倒进去，再 `action: "dry"` 压干粮，或等它自己跑；成品从它里面取。',
-    pitfalls: '钢瓶要留在背包里（可反复用）；它只收生物质、氧气、液氨和三样成品，别的倒不进去；干粮不再用炭化炉。',
+    pitfalls: '钢瓶要留在背包里（可反复用）；它只收生物质、氧气、液氨和三样成品，别的倒不进去；干粮不再用炭化炉；4.15.0 起一罐液氨要 2 kg 液氨。',
   },
   atmo_extractor: {
-    about: '从大气里分离氧气，直接供进居所或着陆舱。',
-    usage: '建在站点，再用 `genesis_pipe { from: "<提取器 id>", to: "<居所 id>/<pod>" }` 接出口；抽氧的提取器只能接居所或着陆舱。',
-    pitfalls: '接去仓库不行（氧要直接供到人在的地方）；大气太稀薄的行星产率很低；耗电大户。',
+    about: '从大气里分离气体：氧气直接供进居所或着陆舱；氨、甲烷、氮气进仓库或母舰货舱。',
+    usage:
+      '建在站点，抽氧要再用 `genesis_pipe { from: "<提取器 id>", to: "<居所 id>/<pod>" }` 接出口（抽氧的提取器只能接居所或着陆舱）；' +
+      '抽别的写 `genesis_install { id: "atmo_extractor", extractGas: "nitrogen" }`（或 ammonia / methane），产出不用接管路。',
+    pitfalls:
+      '接去仓库不行（氧要直接供到人在的地方）；氮气要大气里氮 ≥50%（薄/厚大气都够，产 2 kg/时），氨/甲烷 1 kg/时、门槛 0.5%；耗电大户。',
   },
   habitat: {
     aliases: ['住所', '房子'],
@@ -208,10 +211,14 @@ const BUILDING_NOTES: Record<string, Note> = {
     pitfalls: '两头都在 5 km 内、同一颗行星；进口不能接交易终端；只搬水、饮用水和氧气，散货它不管。',
   },
   chemical_room: {
-    aliases: ['反应室', '化学反应室', '乙烯'],
+    aliases: ['反应室', '化学反应室', '乙烯', '合成氨', '电解水'],
     about: `一台四仓的化工厂：干进、湿进、干出、湿出各 ${CHEMICAL_BAY_KG} kg，自动按配方做，不用点按钮。`,
-    usage: '`genesis_install { id: "chemical_room" }`（300,000 kJ + 30 份钨，每颗行星最多 2 座）；往 `<房间id>:wetIn` 倒水、`<房间id>:dryIn` 倒生物质，4 母星时后 `wetOut` 出乙烯气、`dryOut` 出底物。四个仓都能被机械臂或动力泵选中。',
-    pitfalls: '干仓只收固体、湿仓只收液体和气体；乙烯两条配方按顺序自动做（先合成、再聚合）；做一次 2,000 / 3,000 kJ，断电就停。',
+    usage:
+      '`genesis_install { id: "chemical_room" }`（300,000 kJ + 30 份钨，每颗行星最多 2 座）；' +
+      '乙烯：`<房间id>:wetIn` 倒水、`<房间id>:dryIn` 倒生物质，4 母星时出乙烯气与底物；' +
+      '合成氨：先「电解水」（9 kg 水 → 1 kg 氢气 + 8 kg 氧气，2 母星时、60,000 kJ），再「合成氨」（1 kg 氢 + 5 kg 氮 → 6 kg 氨气，4 母星时、4,000 kJ）。四个仓都能被机械臂或动力泵选中。',
+    pitfalls:
+      '干仓只收固体、湿仓只收液体和气体；配方按顺序自动跑（乙烯 → 聚合 → 电解 → 合成氨），一次只吃对应那步的料；电解水很费电（60,000 kJ/批），别在缺电时开着。',
   },
 };
 
@@ -319,7 +326,7 @@ export const INFO_ENTRIES: InfoEntry[] = (() => {
       label: '风力发电站',
       aliases: ['风电', '风机', '风车', 'wind'],
       facts: [
-        '跑表见 `genesis_recipes`（造价与维护随 4.10.0 调过）',
+        '跑表见 `genesis_info { query: "风力发电站" }`（造价与维护随 4.10.0 调过）',
         `上限：每颗行星 ${WIND_MAX_PER_PLANET} 座`,
         '陆地：风暴带 9,000 · 高山 2,500 · 其余群系 400–1,200 kJ/母星时',
         '气态/冰巨星：按等气压面的风速 1,800–9,000',
@@ -515,6 +522,24 @@ export const INFO_ENTRIES: InfoEntry[] = (() => {
       about: '聚合的副产物：占地方，但商人肯按 10 信用点/kg 收。',
       usage: '交易终端 `target: "chemical_waste"` 自动清；或攒着。',
       pitfalls: '日限 20 kg，堆多了会占反应室干出仓的 80 kg 额度。',
+    },
+    {
+      id: 'hydrogen_gas',
+      label: '氢气',
+      aliases: ['氢', 'hydrogen'],
+      about: '电解水得到的燃气，也是合成氨的原料。',
+      usage:
+        '反应室「电解水」：9 kg 水 → 1 kg 氢气 + 8 kg 氧气（2 母星时、60,000 kJ）；' +
+        '1 kg 氢 + 5 kg 氮 → 6 kg 氨气（合成氨，4 母星时、4,000 kJ）；也可以进【火力发电站】湿仓烧掉，30,000 kJ/kg。',
+      pitfalls: '燃烧值只有电解成本的一半（给满就是零损耗电池）；气体只能装容器，仓库湿区 60 kg。',
+    },
+    {
+      id: 'nitrogen_gas',
+      label: '氮气',
+      aliases: ['氮', 'nitrogen', 'N2'],
+      about: '从大气里抽出来的氮：合成氨的另一半原料。',
+      usage: '`genesis_install { id: "atmo_extractor", extractGas: "nitrogen" }`（大气含氮 ≥50%），2 kg/时，进同站点仓库或母舰货舱。',
+      pitfalls: '氢大气只有约 1% 氮，抽不到；没有仓库/货舱就抽不出来（散回大气）。',
     },
   ];
 

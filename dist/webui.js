@@ -1,4 +1,4 @@
-// _dev/packages/cortico-world-genesis/src/webui/i18n.ts
+// src/webui/i18n.ts
 var ZH = {
   title: "\u521B\u4E16\u8BB0",
   desc: "\u4E00\u9897\u661F\uFF0C\u53EA\u6210\u5F62\u4E00\u6B21\u3002\u9009\u597D\u79CD\u5B50\u4E0E\u51E0\u4E2A\u65CB\u94AE\uFF0C\u5199\u8FDB\u5B58\u6863\u540E\u5C31\u9501\u5B9A\u3002",
@@ -411,7 +411,7 @@ function text(language) {
   return language.startsWith("zh") ? ZH : EN;
 }
 
-// _dev/packages/cortico-world-genesis/src/webui/tokens.ts
+// src/webui/tokens.ts
 var TOKENS = `
 :root {
   --gx-bg: #080b0a;
@@ -574,7 +574,7 @@ function ensureStyles(owner) {
   installed = true;
 }
 
-// _dev/packages/cortico-world-genesis/src/webui/shell.ts
+// src/webui/shell.ts
 var EMPTY = "\u8FD8\u6CA1\u6709\u5B58\u6863 \u2014\u2014 \u53BB\u6700\u540E\u90A3\u4E2A\u300C\u5B58\u6863\u300D\u9875\u7B7E\u65B0\u5EFA\u4E00\u5C40\u3002";
 function emptyText(state) {
   if (state && state.loadError) return `\u5B58\u6863\u8BFB\u4E0D\u8FDB\u6765\uFF1A${state.loadError}\uFF08\u539F\u6587\u4EF6\u5DF2\u5907\u4EFD\u4E3A game.json.before-repair\uFF09`;
@@ -754,7 +754,7 @@ function createShell(ctx, opts) {
   };
 }
 
-// _dev/packages/cortico-world-genesis/src/webui/panels/overview.ts
+// src/webui/panels/overview.ts
 function num2(value, digits = 0) {
   return value.toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits });
 }
@@ -802,7 +802,8 @@ var panel = {
     const status = card(ctx, "\u72B6\u51B5");
     const vital = card(ctx, "\u8981\u7D27\u7684\u6570");
     const todo = card(ctx, "\u4E0B\u4E00\u6B65");
-    shell.body.append(lockedNote, status.el, vital.el, todo.el);
+    const notes = card(ctx, "\u5DE5\u4F5C\u7B14\u8BB0");
+    shell.body.append(lockedNote, status.el, vital.el, todo.el, notes.el);
     const render = () => {
       shell.update(state);
       if (!state || state.locked) {
@@ -810,6 +811,7 @@ var panel = {
         status.body.replaceChildren();
         vital.body.replaceChildren();
         todo.body.replaceChildren();
+        notes.body.replaceChildren();
         return;
       }
       lockedNote.textContent = "";
@@ -853,6 +855,18 @@ var panel = {
         list.append(item);
       }
       todo.body.replaceChildren(list);
+      const book = state.notebook ?? [];
+      if (book.length === 0) {
+        notes.body.replaceChildren(ctx.ui.h("div", "gx-empty", "\u8FD8\u6CA1\u6709\u7B14\u8BB0\u3002\u8BA9 Agent \u7528 genesis_notebook \u8BB0\u4E00\u6761\u64CD\u4F5C\u8981\u70B9\uFF0C\u4E0B\u6B21\u6362\u4F1A\u8BDD\u4E5F\u80FD\u63A5\u4E0A\u3002"));
+      } else {
+        const bookList = ctx.ui.h("div", "gx-list");
+        for (const entry of [...book].reverse()) {
+          const item = ctx.ui.h("div", "gx-item");
+          item.append(ctx.ui.h("span", "gx-faint", entry.at), ctx.ui.h("span", "gx-gap"), ctx.ui.h("span", "gx-num", entry.text));
+          bookList.append(item);
+        }
+        notes.body.replaceChildren(bookList);
+      }
     };
     const load = async () => {
       state = await ctx.invoke("state", []);
@@ -863,7 +877,7 @@ var panel = {
 };
 var overview_default = panel;
 
-// _dev/packages/cortico-world-genesis/src/webui/ui-kit.ts
+// src/webui/ui-kit.ts
 var BIOME_COLORS = [
   "#1f6fb2",
   // 0 海洋
@@ -916,7 +930,7 @@ function errorText(error) {
   return error instanceof Error ? error.message : String(error);
 }
 
-// _dev/packages/cortico-world-genesis/src/webui/map.ts
+// src/webui/map.ts
 var WIDTH = 720;
 var HEIGHT = 360;
 var PX_PER_DEG = HEIGHT / 180;
@@ -981,7 +995,7 @@ function drawMap(canvas, map, territories = []) {
   }
 }
 
-// _dev/packages/cortico-world-genesis/src/webui/panels/surface.ts
+// src/webui/panels/surface.ts
 var panel2 = {
   async mount(ctx) {
     const t = text(ctx.language);
@@ -1145,7 +1159,7 @@ var panel2 = {
 };
 var surface_default = panel2;
 
-// _dev/packages/cortico-world-genesis/src/units.ts
+// src/units.ts
 var O2_LITERS_PER_KG = 700;
 function oxygenLiters(kg) {
   return Math.round(kg * O2_LITERS_PER_KG);
@@ -1153,7 +1167,7 @@ function oxygenLiters(kg) {
 var POD_LIMIT_LABELS = { food: "\u53E3\u7CAE", water: "\u6C34", oxygen: "\u6C27\u6C14" };
 var ALGAE_FIXER_SPECIES = ["cyanobacteria", "diatom", "ice_alga"];
 
-// _dev/packages/cortico-world-genesis/src/webui/panels/farm.ts
+// src/webui/panels/farm.ts
 function num3(value, digits = 0) {
   return value.toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits });
 }
@@ -1226,18 +1240,24 @@ var panel3 = {
       for (const site of f.sites) {
         const rowEl = ctx.ui.h("div", "gx-item");
         const active = site.key === siteKey;
-        const pick = ctx.ui.button(site.key, {
+        const pick = ctx.ui.button(site.name ?? site.key, {
           size: "sm",
           variant: active ? "primary" : void 0,
           onClick: () => void pickSite(site.key)
         });
+        pick.title = site.name ? `${site.name}\uFF08${site.key}\uFF09` : site.key;
         const wet = site.wetness === null || site.wetness === void 0 ? "\u2014" : `${Math.round(site.wetness * 100)}%`;
         const fert = site.fertility === null || site.fertility === void 0 ? "\u2014" : `${Math.round(site.fertility * 100)}%`;
         rowEl.append(
           pick,
-          ctx.ui.h("span", "gx-dim", `${site.kind === "water" ? "\u6C34\u8FB9\u6E7F\u5730" : "\u65F1\u5730"} \xB7 \u6E7F ${wet} \xB7 \u80A5 ${fert} \xB7 ${site.plants} \u682A/\u7FA4${site.ripe > 0 ? ` \xB7 ${site.ripe} \u719F` : ""}`)
+          ctx.ui.h("span", "gx-dim", `${site.name ? `${site.key} \xB7 ` : ""}${site.kind === "water" ? "\u6C34\u8FB9\u6E7F\u5730" : "\u65F1\u5730"} \xB7 \u6E7F ${wet} \xB7 \u80A5 ${fert} \xB7 ${site.plants} \u682A/\u7FA4${site.ripe > 0 ? ` \xB7 ${site.ripe} \u719F` : ""}`)
         );
         sitesCard.append(rowEl);
+        if (active && (site.notes ?? []).length > 0) {
+          for (const note of site.notes ?? []) {
+            sitesCard.append(ctx.ui.h("div", "gx-faint", `\u3000\u8BB0\u7740\uFF1A${note.at} ${note.text}`));
+          }
+        }
       }
       for (const planter of f.planters ?? []) {
         const rowEl = ctx.ui.h("div", "gx-item");
@@ -1264,7 +1284,8 @@ var panel3 = {
         return;
       }
       const crops = (f.crops ?? []).filter((crop) => crop.site === siteKey);
-      const title = siteKey.startsWith("planter:") ? `\u4F5C\u7269 \xB7 \u79CD\u690D\u76C6 ${siteKey.slice("planter:".length)}` : `\u4F5C\u7269 \xB7 ${siteKey}`;
+      const siteName = f.sites.find((s) => s.key === siteKey)?.name;
+      const title = siteKey.startsWith("planter:") ? `\u4F5C\u7269 \xB7 \u79CD\u690D\u76C6 ${siteKey.slice("planter:".length)}` : siteName ? `\u4F5C\u7269 \xB7 ${siteName}\uFF08${siteKey}\uFF09` : `\u4F5C\u7269 \xB7 ${siteKey}`;
       cropsCard.append(head(title));
       if (crops.length === 0) {
         cropsCard.append(ctx.ui.h("div", "gx-empty", "\u8FD9\u91CC\u8FD8\u6CA1\u6709\u4F5C\u7269\uFF1A\u5728\u79CD\u5B50\u533A\u9009\u4E00\u888B\uFF0C\u79CD\u5230\u9009\u4E2D\u7AD9\u70B9\u6216\u79CD\u690D\u76C6\u91CC\u3002"));
@@ -1432,13 +1453,13 @@ var panel3 = {
 };
 var farm_default = panel3;
 
-// _dev/packages/cortico-world-genesis/src/webui/grid-tap.ts
+// src/webui/grid-tap.ts
 var GRID_TAP_BUTTONS = [
   { label: "\u5B58\u8FDB\u7535\u7F51", action: "grid_out" },
   { label: "\u4ECE\u7535\u7F51\u53D6", action: "grid_in" }
 ];
 
-// _dev/packages/cortico-world-genesis/src/webui/panels/industry.ts
+// src/webui/panels/industry.ts
 function num4(value, digits = 0) {
   return value.toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits });
 }
@@ -1692,7 +1713,7 @@ var panel4 = {
 };
 var industry_default = panel4;
 
-// _dev/packages/cortico-world-genesis/src/webui/panels/life.ts
+// src/webui/panels/life.ts
 function num5(value, digits = 0) {
   return value.toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits });
 }
@@ -1833,7 +1854,7 @@ var panel5 = {
 };
 var life_default = panel5;
 
-// _dev/packages/cortico-world-genesis/src/webui/panels/save.ts
+// src/webui/panels/save.ts
 function normalizeSeed(raw) {
   const text2 = raw.trim();
   if (text2 === "") return 20261111;
@@ -2013,7 +2034,7 @@ var panel6 = {
 };
 var save_default = panel6;
 
-// _dev/packages/cortico-world-genesis/src/webui/panels/upgrade.ts
+// src/webui/panels/upgrade.ts
 var upgradePanel = {
   async mount(ctx) {
     const t = text(ctx.language);
@@ -2124,7 +2145,7 @@ var upgradePanel = {
   }
 };
 
-// _dev/packages/cortico-world-genesis/src/webui/panels/protocol.ts
+// src/webui/panels/protocol.ts
 var protocolPanel = {
   async mount(ctx) {
     const t = text(ctx.language);
@@ -2299,7 +2320,7 @@ var protocolPanel = {
   }
 };
 
-// _dev/packages/cortico-world-genesis/src/webui/panels/shop.ts
+// src/webui/panels/shop.ts
 var shopPanel = {
   mount(ctx) {
     const t = text(ctx.language);
@@ -2419,7 +2440,7 @@ var shopPanel = {
   }
 };
 
-// _dev/packages/cortico-world-genesis/src/webui/markdown.ts
+// src/webui/markdown.ts
 function renderMarkdown(owner, text2) {
   const root = owner.createElement("div");
   root.className = "rows";
@@ -2490,7 +2511,7 @@ function inlineNodes(owner, text2) {
   return nodes;
 }
 
-// _dev/packages/cortico-world-genesis/src/webui/panels/guide.ts
+// src/webui/panels/guide.ts
 var guidePanel = {
   mount(ctx) {
     const t = text(ctx.language);
@@ -2588,7 +2609,7 @@ var guidePanel = {
   }
 };
 
-// _dev/packages/cortico-world-genesis/src/webui/client.ts
+// src/webui/client.ts
 var bundle = {
   panels: { overview: overview_default, surface: surface_default, farm: farm_default, industry: industry_default, life: life_default, upgrade: upgradePanel, protocol: protocolPanel, shop: shopPanel, guide: guidePanel, save: save_default }
 };

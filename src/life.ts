@@ -148,6 +148,9 @@ export const O2_PER_BOTTLE = 5;
 export const EXTRACTOR_KJ_PER_HOUR = 500;
 export const EXTRACTOR_OXYGEN_PER_HOUR = 2;
 export const EXTRACTOR_MIN_O2_FRACTION = 0.15;
+/** 抽氮（4.15.0）：氮气浓度够高才有得抽。薄/厚大气都是 78% 左右，氢大气只有 1%。 */
+export const EXTRACTOR_NITROGEN_PER_HOUR = 2;
+export const EXTRACTOR_MIN_N2_FRACTION = 0.5;
 
 /** 光合放氧：每长成 1 kg 干重，放出多少 kg 氧气（偏高的游戏化系数）。 */
 export const OXYGEN_PER_KG_GROWTH = 1.2;
