@@ -59,7 +59,7 @@
 | --- | --- |
 | `genesis_shop` | 商店：货架、当日价、限额、营业窗口；带 `sell` + `amount` 可卖货。商人不在就什么都不行。 |
 | `genesis_buy` | 买：`kind` 取 `random_seed` `premium_seed` `cylinder` `chart` `tungsten` `energy_block` `charcoal` `dry_food` `fertilizer`（`kg`）。种子用 kJ，其余多用信用点；炭与干粮按公斤、每天各 20 kg。 |
-| `genesis_survey` | 测绘：每颗行星的每个群系只认第一次，普通 1 份、难去的地方 2 份，50 信用点/份。 |
+| `genesis_survey` | 测绘：每颗行星的每个群系只认第一次，普通 1 份、难去的地方 2 份，50 信用点/份。在**非母星**行星测到新群系会额外带回 1 份异星生命样本（协议与再创世用，不在背包里）。 |
 | `genesis_orders` | 商人的基因订单：接单、交货；只在开张时能做。 |
 
 ## 七、物流与自动化
@@ -76,7 +76,7 @@
 | 工具 | 说明 |
 | --- | --- |
 | `genesis_protocol` | 唤醒清单：12 条三章；门槛只数前 11 条，第 12 条是结果。 |
-| `genesis_wake` | 叫醒人类：`habitat` 或 `carrier` 可指定；室内 5–32℃ 才肯住，休眠舱没人了会报错。 |
+| `genesis_wake` | 叫醒人类（前 11 条协议）：人从休眠舱出来，不传 `habitat` 就按空位分进各座居所（每座 20 人、只住 5–32℃）；传 `habitat`/`carrier` 只进那一座。休眠舱没人了或居所住满了会报错。叫醒成功后休眠损耗清零。 |
 | `genesis_mutate` | 诱变：一袋种子 → 3–5 颗基因抖动的种子，需站在诱变室站点。 |
 | `genesis_guide` | 教程：不带 `topic` 给目录；`start` `plan` `time` `power` `mine` `farm` `logistics` `trade` `upgrade` `life` `trouble`。 |
 | `genesis_tools` | 这张表。`query` 可搜工具名或关键词。 |

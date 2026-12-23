@@ -1,6 +1,7 @@
-import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, unlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import type { GenesisSpec, StarSystem } from './model.ts';
+import { backupRaw, parseJsonTolerant, writeTextAtomic } from './save-io.ts';
 import { assertSave } from './schema.ts';
 import { createSystem } from './system.ts';
 
@@ -47,7 +48,9 @@ export class GenesisStore {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
       throw error;
     }
-    const save = JSON.parse(raw) as GenesisSave;
+    const { value, stripped } = parseJsonTolerant(raw);
+    const save = value as GenesisSave;
+    if (stripped) await backupRaw(this.file, raw);
     // 先过格式校验：字段缺了、类型错了、轨道不是升序、卫星超了上限，都在这里被拦下，
     // 而不是等到后面某个计算拿到 undefined 才炸。
     assertSave(save);
@@ -56,6 +59,7 @@ export class GenesisStore {
     if (recomputed.specHash !== save.system.specHash) {
       throw new Error('存档里的系统与 spec 对不上，可能被改过；删掉存档重来。');
     }
+    if (stripped) await writeTextAtomic(this.file, `${JSON.stringify(save, null, 2)}\n`).catch(() => {});
     return save;
   }
 
@@ -67,8 +71,7 @@ export class GenesisStore {
    */
   async overwrite(system: StarSystem): Promise<void> {
     const save: GenesisSave = { schema: 5, createdAt: this.clock(), spec: system.spec, system };
-    await mkdir(dirname(this.file), { recursive: true });
-    await writeFile(this.file, `${JSON.stringify(save, null, 2)}\n`, 'utf8');
+    await writeTextAtomic(this.file, `${JSON.stringify(save, null, 2)}\n`);
   }
 
   async createOnce(spec: GenesisSpec): Promise<CreateOnceResult> {
@@ -77,8 +80,7 @@ export class GenesisStore {
 
     const system = createSystem(spec);
     const save: GenesisSave = { schema: 5, createdAt: this.clock(), spec: system.spec, system };
-    await mkdir(dirname(this.file), { recursive: true });
-    await writeFile(this.file, `${JSON.stringify(save, null, 2)}\n`, 'utf8');
+    await writeTextAtomic(this.file, `${JSON.stringify(save, null, 2)}\n`);
     return { system, created: true, path: this.file };
   }
 

@@ -65,11 +65,12 @@ const panel: WebUiPanel = {
       const capacity = state.habitats.length * 20;
       const sleepers = state.power?.ship?.sleepers ?? 0;
       const labor = Math.floor(awake / 5);
-      const wake = ctx.ui.button('叫醒一批', {
+      const wake = ctx.ui.button(sleepers > 0 ? '叫醒一批' : t.protoAwakened, {
         size: 'sm',
         variant: 'primary',
         onClick: () => void act('wake', []),
       });
+      wake.disabled = sleepers <= 0;
       peopleCard.append(head('人口', wake));
       peopleCard.append(
         ctx.ui.h('div', 'gx-row', `常住 ${num(awake)} / ${num(capacity)} · 休眠舱 ${num(sleepers)} 人 · 人手 ${num(labor)} 份（每 5 人一份）`),
@@ -87,7 +88,7 @@ const panel: WebUiPanel = {
             ctx.ui.h(
               'div',
               layers > 0 ? 'gx-bad' : 'gx-faint',
-              `断供 ${num(shortHours)} 母星时 · 休眠损耗 ${layers}/5 层 · ${cost}`,
+              `断供 ${num(shortHours)} 母星时 · 休眠损耗 ${layers}/${ship.maxDebtLayers ?? 3} 层 · ${cost}`,
             ),
           );
         } else {

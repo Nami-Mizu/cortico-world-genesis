@@ -55,6 +55,7 @@ import {
   CRYO_GRACE_HOME_HOURS,
   CRYO_REVIVE_BUFFER_HOURS,
   CRYO_REVIVE_PER_LAYER,
+  CRYO_SHORT_CAP_HOME_HOURS,
   EXTRACTOR_OXYGEN_PER_HOUR,
   FULL_HABITAT_DEMAND,
   FULL_HABITAT_DORMANT_DEMAND,
@@ -3370,7 +3371,8 @@ export const PLANTER_SUBSTRATE = { n: 0.36, p: 0.24, k: 0.28, trace: 0.12 } as c
 
 /**
  * 【着陆舱】：坠毁的船本身。一开局就摆在那儿，里面是迫降前攒下的口粮、水和氧气。
- * 20 个人睡着时每小时只吃 20%，40 kg 粮 / 160 L 水 / 24 kg 氧大约够 400 / 400 / 171 母星时。
+ * 睡着的人只按清醒时的 20% 吃：20 人每小时 0.1 kg 粮、0.4 L 水、0.14 kg 氧，
+ * 40 kg 粮 / 160 L 水 / 24 kg 氧大约够 80 / 320 / 48 母星时。
  * 醒着的人吃居所里的，睡着的人吃着陆舱里的——谁都不能白吃。
  */
 /* 特许执照：两条广播，各用对方的主货币买。 */
@@ -4318,8 +4320,10 @@ export interface ShipSupplyStatus {
   warnHours: number;
   /** 着陆舱累计断供了多少母星时。 */
   cryoShortHours: number;
-  /** 已经攒下的休眠损耗层数（0–5）。 */
+  /** 已经攒下的休眠损耗层数（0–CRYO_DEBT_MAX_LAYERS）。 */
   debtLayers: number;
+  /** 休眠损耗最多几层（面板照着显示）。 */
+  maxDebtLayers: number;
   /** 现在叫醒一批（最多 20 人）要先补的粮、水、氧；没人在睡时是 0。 */
   reviveFood: number;
   reviveWater: number;
@@ -4353,7 +4357,9 @@ function eatFood(pull: (resource: string, want: number) => number, need: number)
   const fresh = pull('biomass', need);
   const rest = Math.max(0, need - fresh);
   if (rest <= 1e-9) return fresh;
-  const dry = pull('dry_food', round3(rest * DRIED_FOOD_RATIO));
+  // 4.17.0：别把干粮的需求先取整。小段等待（几秒到几分钟）里需求只有零点几克，
+  // round3 会把它抹成 0 → 拉起 0 kg 干粮 → 拟合「不够吃」→ 刚叫醒的人整批睡回去。
+  const dry = pull('dry_food', rest * DRIED_FOOD_RATIO);
   return fresh + dry * DRY_FOOD_EQUIV_KG;
 }
 
@@ -4408,6 +4414,7 @@ export function shipSupplyStatus(state: GameState): ShipSupplyStatus {
     warnHours: POD_WARN_HOME_HOURS,
     cryoShortHours: round3(state.cryoShortHours ?? 0),
     debtLayers: cryoDebtLayers(state),
+    maxDebtLayers: CRYO_DEBT_MAX_LAYERS,
     reviveFood: sleepers > 0 ? reviveDemand(state, PEOPLE_PER_HABITAT).food : 0,
     reviveWater: sleepers > 0 ? reviveDemand(state, PEOPLE_PER_HABITAT).water : 0,
     reviveOxygen: sleepers > 0 ? reviveDemand(state, PEOPLE_PER_HABITAT).oxygen : 0,
@@ -4423,7 +4430,7 @@ export function cryoDebtLayers(state: GameState): number {
 
 /** 叫醒 people 个人要付的东西：先留 CRYO_REVIVE_BUFFER_HOURS 小时的补给，再按层补亏空。 */
 export interface ReviveDemand {
-  /** 已经攒下的休眠损耗层数（0–5）。 */
+  /** 已经攒下的休眠损耗层数（0–CRYO_DEBT_MAX_LAYERS）。 */
   layers: number;
   /** 干生物质，kg。 */
   food: number;
@@ -7309,7 +7316,10 @@ function finishLife(
     // 断供要留下账：攒够宽限期后，每 24 小时一层「休眠损耗」，叫醒时按层补料。
     // 只在真的给不齐、且持续超过 1 母星时时累加；补给充足时不回血，欠下的照旧（这是损伤，不是计时）。
     if (persistedShort) {
-      next = { ...next, cryoShortHours: round3((next.cryoShortHours ?? 0) + dormantHours) };
+      next = {
+        ...next,
+        cryoShortHours: Math.min(CRYO_SHORT_CAP_HOME_HOURS, round3((next.cryoShortHours ?? 0) + dormantHours)),
+      };
     }
     const lastLowstock = next.lastLowstockHomeHours;
     const lowstockDue = lastLowstock === undefined || nowHours - lastLowstock >= 6 - 1e-9;
@@ -7328,8 +7338,8 @@ function finishLife(
     } else if (
       beforeHours !== null &&
       afterHours !== null &&
-      beforeHours > POD_WARN_HOME_HOURS &&
-      afterHours <= POD_WARN_HOME_HOURS
+      beforeHours >= POD_WARN_HOME_HOURS &&
+      afterHours < POD_WARN_HOME_HOURS
     ) {
       next = { ...next, lastLowstockHomeHours: nowHours };
       events.push({
@@ -7396,7 +7406,9 @@ function finishLife(
   const housed = structures.filter((s) => s.kind === 'habitat');
   const capacity = housed.length * PEOPLE_PER_HABITAT;
   let population = structures.filter((s) => s.kind === 'habitat').reduce((n, s) => n + (s.awake ?? 0), 0);
-  if (starved) {
+  if (starved || population <= 0) {
+    // 没人醒着就没有人生养：以前这里只判「没断供」，导致开局的休眠阶段每 96 母星时
+    // 也会在空居所里「生」出一个孩子，孩子断供又回休眠舱，凭空多出一整船的人。
     birthHours = 0;
   } else if (housed.length > 0 && elapsed > 0) {
     birthHours += elapsed;
@@ -7598,7 +7610,8 @@ export const HABITAT_COMFORT_C = { min: 5, max: 32 } as const;
 export const HABITAT_CLIMATE_PULL_C = 12;
 
 /**
- * 居所室内温度：没通电就是外面多少度里面多少度，通电后向 18℃ 拉，最多拉 12℃。
+ * 居所室内温度：同站点有通电的温室、且它压得出温度时，室内就是温室的温度（4.16.6）；
+ * 没有温室时按旧规则：没通电就是外面多少度里面多少度，通电后向 18℃ 拉，最多拉 12℃。
  * 不是岩石行星的地表（气态冰巨星的等气压面）按 18℃ 算，不拿天气为难人。
  */
 export function habitatInteriorC(
@@ -7610,15 +7623,22 @@ export function habitatInteriorC(
   const site = state.sites.find((s) => s.key === habitat.siteKey);
   const planet = site ? system.planets[site.planetIndex - 1] : undefined;
   if (!site || !planet || planet.surface.kind !== 'terrestrial') return 18;
-  const ambient = climateAt(
-    planet.surface,
-    site.latDeg,
-    site.lonDeg,
-    nowPlanetHours(state, nowMs),
-    yearHomeHoursOf(state),
-    planet.obliquityDeg,
-  ).tempC;
-  if (!structurePowered(state, habitat)) return ambient;
+  const climate = withIceWater(
+    site,
+    climateAt(planet.surface, site.latDeg, site.lonDeg, nowPlanetHours(state, nowMs), yearHomeHoursOf(state), planet.obliquityDeg),
+  );
+  // 群系改变器把这块地拉向温和气候，居所也跟着用改造后的室外温度。
+  if (state.terra) {
+    const terra = terraClimate(planet.surface, state.terra, site.planetIndex, site.cellI, site.cellJ, climate);
+    climate.tempC = terra.tempC;
+  }
+  const greenhouse = state.structures.find((s) => s.kind === 'greenhouse' && s.siteKey === site.key);
+  if (greenhouse && structurePowered(state, greenhouse)) {
+    const inside = greenhouseClimate(climate.tempC, greenhouse);
+    if (inside !== null) return round2(inside.tempC);
+  }
+  const ambient = climate.tempC;
+  if (!structurePowered(state, habitat)) return round2(ambient);
   const pull = Math.max(-HABITAT_CLIMATE_PULL_C, Math.min(HABITAT_CLIMATE_PULL_C, 18 - ambient));
   return round2(ambient + pull);
 }
@@ -7672,7 +7692,11 @@ export function habitatComfortIssue(
   );
 }
 
-/** 叫醒居所里的人类（协议全完成之后）。 */
+/**
+ * 叫醒人类（协议前 11 条全完成之后）。
+ * 不传 id：从休眠舱里把人按空位分进各座居所（每座最多 20 人、只住进室温 5–32℃ 的居所）。
+ * 传 id：只叫醒进那一个居所（或空天母舰）。
+ */
 export function wakeHumans(
   system: StarSystem,
   state: GameState,
@@ -7680,23 +7704,81 @@ export function wakeHumans(
   nowMs?: number,
 ): { state: GameState; text: string; awakened: boolean } {
   const carrier = structureId ? state.structures.find((s) => s.kind === 'carrier' && s.id === structureId) : undefined;
-  const habitat = carrier ? undefined : state.structures.find((s) => s.kind === 'habitat' && (!structureId || s.id === structureId));
-  if (!habitat && !carrier) throw new Error('还没有居所——先建一座，再接人过来。');
-  if (carrier && (carrier.crew ?? 0) > 0) throw new Error('这艘空天母舰上已经有人了。');
-  if (habitat && (habitat.awake ?? 0) > 0) throw new Error('这里已经有人醒着了。');
+  const wanted = structureId && !carrier ? state.structures.find((s) => s.kind === 'habitat' && s.id === structureId) : undefined;
+  if (structureId && !carrier && !wanted) throw new Error('没有这座居所（也不是空天母舰）——看看建筑清单里的 id。');
+  const habitatEntries = state.structures
+    .map((structure, index) => ({ structure, index }))
+    .filter(({ structure }) => structure.kind === 'habitat' && (!wanted || structure.id === wanted.id));
+  if (habitatEntries.length === 0 && !carrier) throw new Error('还没有居所——先建一座，再接人过来。');
   // 门槛只算前 11 条：第 12 条「叫醒第一批人类」是这件事的结果，拿它当条件就死锁了。
   const ready = protocolStatus(state).filter((t) => t.id !== 'wake' && t.done).length;
   const needed = PROTOCOL_TASKS.length - 1;
   if (ready < needed) {
     throw new Error(`协议还有 ${needed - ready} 项没完成——先照清单把生活底线搭起来，再叫醒他们。`);
   }
-  const comfort = habitat ? habitatComfortIssue(system, state, habitat, nowMs) : null;
-  if (comfort) throw new Error(comfort);
   const sleepers = sleepersOf(state);
   if (sleepers <= 0) {
     throw new Error('休眠舱里已经没人了——这一船的人全醒了，之后只能靠他们自己生养。');
   }
-  const taking = Math.min(carrier ? CARRIER_CREW_CAP : PEOPLE_PER_HABITAT, sleepers);
+  const structures = [...state.structures];
+  const placed: Array<{ id: string; count: number }> = [];
+  let taking = 0;
+  if (carrier) {
+    const used = carrier.crew ?? 0;
+    const room = Math.max(0, CARRIER_CREW_CAP - used);
+    if (room <= 0) throw new Error('空天母舰上已经住满了。');
+    taking = Math.min(room, sleepers);
+    const index = state.structures.findIndex((s) => s.id === carrier.id);
+    if (index >= 0) structures[index] = { ...carrier, crew: used + taking };
+    placed.push({ id: carrier.id, count: taking });
+  } else {
+    const rooms = habitatEntries
+      .map(({ structure, index }) => ({
+        structure,
+        index,
+        room: Math.max(0, PEOPLE_PER_HABITAT - (structure.awake ?? 0)),
+      }))
+      .filter((r) => r.room > 0);
+    if (rooms.length === 0) {
+      throw new Error(
+        wanted
+          ? `这座居所已经住满了（${PEOPLE_PER_HABITAT} 人）——换一座，或者不传 habitat 让它按空位分。`
+          : '居所都住满了——再建一座居所再来叫人。',
+      );
+    }
+    const usable = rooms.filter((r) => habitatComfortIssue(system, state, r.structure, nowMs) === null);
+    if (usable.length === 0) {
+      throw new Error(habitatComfortIssue(system, state, rooms[0]!.structure, nowMs)!);
+    }
+    const totalRoom = usable.reduce((n, r) => n + r.room, 0);
+    taking = Math.min(totalRoom, sleepers);
+    // 尽量平均地分：每次挑「当前人数最少的」那座，直到这次要叫醒的人都放下。
+    const allowedLeft = usable.map((r) => r.room);
+    let left = taking;
+    while (left > 0) {
+      let pick = -1;
+      let low = Number.POSITIVE_INFINITY;
+      for (let i = 0; i < usable.length; i += 1) {
+        if (allowedLeft[i]! <= 0) continue;
+        const count = (usable[i]!.structure.awake ?? 0) + (usable[i]!.room - allowedLeft[i]!);
+        if (count < low) {
+          low = count;
+          pick = i;
+        }
+      }
+      if (pick < 0) break;
+      allowedLeft[pick]! -= 1;
+      left -= 1;
+    }
+    taking -= left;
+    for (let i = 0; i < usable.length; i += 1) {
+      const add = usable[i]!.room - allowedLeft[i]!;
+      if (add <= 0) continue;
+      const r = usable[i]!;
+      structures[r.index] = { ...r.structure, awake: (r.structure.awake ?? 0) + add };
+      placed.push({ id: r.structure.id, count: add });
+    }
+  }
   // 叫醒是要付账的：B 的兜底——舱里得先留出 24 小时的休眠补给；
   // A 的惩罚——宽限期过后每 24 小时攒一层休眠损耗，每人每层补 0.4 kg 粮、0.5 L 水、0.1 kg 氧。
   const demand = reviveDemand(state, taking);
@@ -7728,24 +7810,28 @@ export function wakeHumans(
     if ((pod[key] ?? 0) <= 0) delete pod[key];
   }
   const reviveNote = `叫醒前先垫了一顿：用掉 ${demand.food} kg 口粮、${demand.water} L 水、${oxygenLiters(demand.oxygen)} L 氧气${demand.layers > 0 ? `（含 ${demand.layers} 层休眠损耗）` : ''}。`;
-  const structures = state.structures.map((s) => {
-    if (carrier && s.id === carrier.id) return { ...s, crew: taking };
-    if (habitat && s.id === habitat.id) return { ...s, awake: taking };
-    return s;
-  });
+  const placedNote =
+    placed.length > 1
+      ? `他们分头住进了 ${placed.map((p) => `${p.id} ${p.count} 人`).join('、')}。`
+      : '';
+  // 4.17.0：醒来的人已经按层补过料，休眠损耗连带断供计时一起清掉：
+  // 不然面板会一直显示 3/3 层，下次叫醒还会重复收这笔钱。
+  const woke: GameState = {
+    ...state,
+    structures,
+    stores: { ...state.stores, [SHIP_POD_ID]: pod },
+    awakened: true,
+    sleepers: sleepers - taking,
+    birthHours: state.birthHours ?? 0,
+    cryoShortHours: 0,
+  };
+  delete woke.cryoShortSince;
   return {
-    state: {
-      ...state,
-      structures,
-      stores: { ...state.stores, [SHIP_POD_ID]: pod },
-      awakened: true,
-      sleepers: sleepers - taking,
-      birthHours: state.birthHours ?? 0,
-    },
+    state: woke,
     text:
       (carrier
         ? `${taking} 个人爬进了空天母舰的乘员舱。他们隔着舷窗往下看：云层像海，风在船身外面刮得整艘船轻轻发抖。`
-        : `${taking} 个人从休眠舱里坐了起来。他们先是很久没说话，然后问你：这是哪。`) +
+        : `${taking} 个人从休眠舱里坐了起来。他们先是很久没说话，然后问你：这是哪。${placedNote}`) +
       (sleepers - taking > 0 ? `休眠舱里还剩 ${sleepers - taking} 个人。` : '这一船的人，现在全醒了。') +
       reviveNote,
     awakened: true,
@@ -8224,9 +8310,15 @@ export function deserializeGame(system: StarSystem, raw: unknown): GameState {
   if (!Array.isArray(charts) || charts.some((v) => typeof v !== 'string')) {
     throw new Error('game.json 的星图不是字符串数组。');
   }
+  // 旧档里攒到 4–5 层的断供时数夹回满层：层数上限现在是 CRYO_DEBT_MAX_LAYERS，读档即生效。
+  const cryoShortHours = Math.min(
+    Number((g as { cryoShortHours?: unknown }).cryoShortHours ?? 0),
+    CRYO_SHORT_CAP_HOME_HOURS,
+  );
   return {
     ...(g as GameState),
     charts: charts as string[],
+    cryoShortHours,
     lastArmsHomeHours,
     lastCycleWarnDay,
     lastIndustryHomeHours,

@@ -11,7 +11,7 @@ const EMPTY = '还没有存档 —— 去最后那个「存档」页签新建一
 
 /** 「读不到状态」有两种原因，说的话要不一样：没创世 vs 存档读不进来。 */
 export function emptyText(state: { locked?: boolean; loadError?: string | null } | null): string {
-  if (state && state.loadError) return `存档读不进来：${state.loadError}（原文件已备份为 game.json.before-repair）`;
+  if (state && state.loadError) return `存档读不进来：${state.loadError}（原存档的备份在存档目录的 *.before-repair 文件里）`;
   return EMPTY;
 }
 
@@ -155,7 +155,7 @@ export function createShell(ctx: WebUiPanelContext, opts: { title: string; desc?
     update(state: GenesisPanelState | null) {
       if (!state || state.locked) {
         paintPause(false);
-        clock.textContent = '未创世';
+        clock.textContent = state?.loadError ? '存档读不进来' : '未创世';
         where.textContent = '';
         energy.textContent = '';
         tungsten.textContent = '';

@@ -577,7 +577,7 @@ function ensureStyles(owner) {
 // src/webui/shell.ts
 var EMPTY = "\u8FD8\u6CA1\u6709\u5B58\u6863 \u2014\u2014 \u53BB\u6700\u540E\u90A3\u4E2A\u300C\u5B58\u6863\u300D\u9875\u7B7E\u65B0\u5EFA\u4E00\u5C40\u3002";
 function emptyText(state) {
-  if (state && state.loadError) return `\u5B58\u6863\u8BFB\u4E0D\u8FDB\u6765\uFF1A${state.loadError}\uFF08\u539F\u6587\u4EF6\u5DF2\u5907\u4EFD\u4E3A game.json.before-repair\uFF09`;
+  if (state && state.loadError) return `\u5B58\u6863\u8BFB\u4E0D\u8FDB\u6765\uFF1A${state.loadError}\uFF08\u539F\u5B58\u6863\u7684\u5907\u4EFD\u5728\u5B58\u6863\u76EE\u5F55\u7684 *.before-repair \u6587\u4EF6\u91CC\uFF09`;
   return EMPTY;
 }
 function num(value, digits = 0) {
@@ -687,7 +687,7 @@ function createShell(ctx, opts) {
     update(state) {
       if (!state || state.locked) {
         paintPause(false);
-        clock.textContent = "\u672A\u521B\u4E16";
+        clock.textContent = state?.loadError ? "\u5B58\u6863\u8BFB\u4E0D\u8FDB\u6765" : "\u672A\u521B\u4E16";
         where.textContent = "";
         energy.textContent = "";
         tungsten.textContent = "";
@@ -838,7 +838,8 @@ var panel = {
         ["\u8FD8\u80FD\u6491", hours === null || hours === void 0 ? "\u2014" : `${num2(hours)} \u6BCD\u661F\u65F6`, hours !== null && hours !== void 0 && hours < 72 ? "gx-bad" : void 0],
         ["\u7535", power ? `${num2(power.energyKj)} kJ` : "\u2014"],
         ["\u4FE1\u7528\u70B9", power ? num2(power.credits) : "\u2014"],
-        ["\u94A8", power ? `${num2(power.tungsten)} \u4EFD` : "\u2014"]
+        ["\u94A8", power ? `${num2(power.tungsten)} \u4EFD` : "\u2014"],
+        ["\u5F02\u661F\u6837\u672C", `${num2(state.samples ?? 0)} \u4EFD`]
       ];
       for (const [k, v, tone] of cells) {
         const cell = ctx.ui.h("div");
@@ -1763,11 +1764,12 @@ var panel5 = {
       const capacity = state.habitats.length * 20;
       const sleepers = state.power?.ship?.sleepers ?? 0;
       const labor = Math.floor(awake / 5);
-      const wake = ctx.ui.button("\u53EB\u9192\u4E00\u6279", {
+      const wake = ctx.ui.button(sleepers > 0 ? "\u53EB\u9192\u4E00\u6279" : t.protoAwakened, {
         size: "sm",
         variant: "primary",
         onClick: () => void act("wake", [])
       });
+      wake.disabled = sleepers <= 0;
       peopleCard.append(head("\u4EBA\u53E3", wake));
       peopleCard.append(
         ctx.ui.h("div", "gx-row", `\u5E38\u4F4F ${num5(awake)} / ${num5(capacity)} \xB7 \u4F11\u7720\u8231 ${num5(sleepers)} \u4EBA \xB7 \u4EBA\u624B ${num5(labor)} \u4EFD\uFF08\u6BCF 5 \u4EBA\u4E00\u4EFD\uFF09`)
@@ -1785,7 +1787,7 @@ var panel5 = {
             ctx.ui.h(
               "div",
               layers > 0 ? "gx-bad" : "gx-faint",
-              `\u65AD\u4F9B ${num5(shortHours)} \u6BCD\u661F\u65F6 \xB7 \u4F11\u7720\u635F\u8017 ${layers}/5 \u5C42 \xB7 ${cost}`
+              `\u65AD\u4F9B ${num5(shortHours)} \u6BCD\u661F\u65F6 \xB7 \u4F11\u7720\u635F\u8017 ${layers}/${ship.maxDebtLayers ?? 3} \u5C42 \xB7 ${cost}`
             )
           );
         } else {
@@ -2250,7 +2252,8 @@ var protocolPanel = {
         recreateList.append(ctx.ui.h("li", "muted", t.recreateBlocked));
         for (const blocker of panel7.recreate.blockers) recreateList.append(ctx.ui.h("li", "", blocker));
       }
-      if (panel7.awakened) {
+      const sleepersLeft = panel7.population?.sleepers ?? 0;
+      if (panel7.awakened && sleepersLeft <= 0) {
         wakeButton.disabled = true;
         wakeButton.textContent = t.protoAwakened;
       } else {

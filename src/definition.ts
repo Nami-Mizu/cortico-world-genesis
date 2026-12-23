@@ -114,8 +114,8 @@ export const GENESIS: WorldDefinition<GenesisConfigSection> = {
         en: 'In the mutation room, turn one seed bag into 3–5 seeds with jittered genes (stand at that site; takes 0.5 home hours).',
       },
       genesis_wake: {
-        zh: '叫醒居所里的人类。协议 12 条必须全部完成；着陆舱里要留出 24 小时补给，断供超过 72 母星时会攒下休眠损耗（每 24 小时一层、最多 5 层），叫醒时每人每层补 0.4 kg 粮、0.5 L 水、70 L 氧，补不齐会被拒绝并报出差多少。',
-        en: 'Wake the hibernating humans in a habitat. All twelve protocol tasks must be done first; the pod must hold 24 hours of supplies, and shortages beyond 72 home hours build cryo debt (one layer per 24 hours, max 5) costing 0.4 kg food, 0.5 L water and 0.1 kg oxygen per person per layer at wake time.',
+        zh: '叫醒人类：前 11 条协议全完成之后才行。人是从休眠舱里出来的（休眠舱减人、居所加人），不传 habitat 就按空位分进各座居所（每座 20 人，只住 5–32℃）；传 habitat 或 carrier 只往那一座里叫。着陆舱里要留出 24 小时补给，断供超过 72 母星时会攒下休眠损耗（每 24 小时一层、最多 3 层），叫醒时每人每层补 0.4 kg 粮、0.5 L 水、70 L 氧，补不齐会被拒绝并报出差多少；叫醒成功后休眠损耗清零。',
+        en: 'Wake the hibernating humans. The first eleven protocol tasks must be done first. People come out of the pod (the pod count drops and habitats fill up): without a habitat id they are spread into every habitat that has room (20 per habitat, 5–32°C only); with a habitat or carrier id only that one is filled. The pod must hold 24 hours of supplies, and shortages beyond 72 home hours build cryo debt (one layer per 24 hours, max 3) costing 0.4 kg food, 0.5 L water and 0.1 kg oxygen per person per layer at wake time; a successful wake clears the debt.',
       },
       genesis_reset: {
         zh: '删档重开：必须传 confirm: "DELETE"。会丢掉整颗星球与全部时间进度，慎用。',

@@ -71,8 +71,10 @@ export interface GenesisPanelShip {
   limiting?: 'food' | 'water' | 'oxygen' | null;
   /** 着陆舱累计断供了多少母星时（宽限期后要按层补料）。 */
   cryoShortHours?: number;
-  /** 已经攒下的休眠损耗层数（0–5）。 */
+  /** 已经攒下的休眠损耗层数（0–maxDebtLayers）。 */
   debtLayers?: number;
+  /** 休眠损耗最多几层。 */
+  maxDebtLayers?: number;
   /** 现在叫醒一批（最多 20 人）要先补的粮、水、氧。 */
   reviveFood?: number;
   reviveWater?: number;
@@ -250,6 +252,8 @@ export interface GenesisPanelState {
   recentEvents?: Array<{ id: number; text: string }>;
   /** 工作笔记（最近 5 条，最近的在后）。 */
   notebook?: Array<{ at: string; text: string }>;
+  /** 异星生命样本（非母星测绘新群系带回；协议与再创世用）。 */
+  samples?: number;
   locked: boolean;
   card: string | null;
   planets: GenesisPlanetRow[];

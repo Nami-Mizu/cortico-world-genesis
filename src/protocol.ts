@@ -103,8 +103,15 @@ export function protocolText(state: GameState): string {
       lines.push('', `## ${CHAPTER_TITLES[row.chapter as 1 | 2 | 3]}`);
     }
     const mark = row.done ? '[x]' : '[ ]';
-    const pct = row.done ? '' : `（${Math.round(row.progress * 100)}%）`;
+    const pct = row.done
+      ? ''
+      : row.id === 'sample'
+        ? `（已带回 ${Math.min(1, state.samples ?? 0)}/1 份）`
+        : `（${Math.round(row.progress * 100)}%）`;
     lines.push(`${mark} ${row.title}${pct}`);
+    if (row.id === 'sample' && !row.done) {
+      lines.push('  在非母星的行星上建一个站点、用 genesis_survey 测这个行星还没测过的群系，就会带回 1 份异星样本。');
+    }
   }
   lines.push('', `共 ${protocolDone(state)} / ${PROTOCOL_TASKS.length}。`);
   const ready = protocolReady(state);

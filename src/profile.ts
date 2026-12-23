@@ -1,6 +1,7 @@
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { populationOf, sleepersOf, type GameState, type SeedBag, type Upgrades } from './game.ts';
+import { parseJsonTolerant, writeTextAtomic } from './save-io.ts';
 
 /** 点火燃料的资源 id（`flora.ts` 的 RESOURCE_LABELS 里叫「氘氚燃料」）。 */
 export const FUEL_RESOURCE = 'deuterium';
@@ -103,7 +104,7 @@ export class ProfileStore {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
       throw error;
     }
-    const parsed = JSON.parse(raw) as Profile;
+    const parsed = parseJsonTolerant(raw).value as Profile;
     if (parsed.schema !== PROFILE_SCHEMA) {
       throw new Error(`profile.json 的 schema 是 ${String(parsed.schema)}，这一版只认识 ${PROFILE_SCHEMA}。`);
     }
@@ -111,7 +112,6 @@ export class ProfileStore {
   }
 
   async write(profile: Profile): Promise<void> {
-    await mkdir(dirname(this.file), { recursive: true });
-    await writeFile(this.file, `${JSON.stringify(profile, null, 2)}\n`, 'utf8');
+    await writeTextAtomic(this.file, `${JSON.stringify(profile, null, 2)}\n`);
   }
 }

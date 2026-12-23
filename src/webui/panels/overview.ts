@@ -102,6 +102,7 @@ const panel: WebUiPanel = {
         ['电', power ? `${num(power.energyKj)} kJ` : '—'],
         ['信用点', power ? num(power.credits) : '—'],
         ['钨', power ? `${num(power.tungsten)} 份` : '—'],
+        ['异星样本', `${num(state.samples ?? 0)} 份`],
       ];
       for (const [k, v, tone] of cells) {
         const cell = ctx.ui.h('div');

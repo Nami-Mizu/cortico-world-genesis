@@ -120,7 +120,8 @@ export const protocolPanel: WebUiPanel = {
         recreateList.append(ctx.ui.h('li', 'muted', t.recreateBlocked));
         for (const blocker of panel.recreate.blockers) recreateList.append(ctx.ui.h('li', '', blocker));
       }
-      if (panel.awakened) {
+      const sleepersLeft = panel.population?.sleepers ?? 0;
+      if (panel.awakened && sleepersLeft <= 0) {
         wakeButton.disabled = true;
         wakeButton.textContent = t.protoAwakened;
       } else {

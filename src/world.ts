@@ -709,7 +709,7 @@ export const GENESIS_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
   },
   {
     name: 'genesis_survey',
-    description: '在你脚下的站点采测绘数据（0.1 母星时）。每颗行星的**每个群系**只认第一次；难去的地方（高纬、高山、海/冰盖/风暴带）给 2 份，别的 1 份。测绘数据可以卖给商人。',
+    description: '在你脚下的站点采测绘数据（0.1 母星时）。每颗行星的**每个群系**只认第一次；难去的地方（高纬、高山、海/冰盖/风暴带）给 2 份，别的 1 份。测绘数据可以卖给商人。在**非母星**行星测到新群系会带回 1 份异星生命样本（协议与再创世要用）。',
     tags: ['write'],
     parameters: SURVEY_PARAMETERS,
   },
@@ -843,13 +843,15 @@ export const GENESIS_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
   },
   {
     name: 'genesis_wake',
-    description: '叫醒人类：只有 12 条协议全部完成之后才行。叫醒后人类会住进居所。',
+    description:
+      '叫醒人类：前 11 条协议全完成之后才行。人是从休眠舱里出来的：不传 habitat 就按空位分进各座居所（每座 20 人，只住 5–32℃、有温室的优先用温室温度），' +
+      '叫醒会扣舱里的垫底补给与休眠损耗，成功之后休眠损耗清零。',
     tags: ['write'],
     parameters: {
       type: 'object',
       additionalProperties: false,
       properties: {
-        habitat: { type: 'string', description: '可选：居所 id。不传用第一座。' },
+        habitat: { type: 'string', description: '可选：只往这一座居所（或空天母舰）里叫；不传就按空位把人分到各座居所。' },
       },
       required: [],
     },
@@ -1442,55 +1444,68 @@ export class GenesisWorld implements World {
   async start(host: WorldHost): Promise<void> {
     this.host = host;
     this.loadError = null;
+    this.system = null;
+    this.game = null;
     try {
       const save = await this.store.read();
       this.system = save?.system ?? null;
-      this.game = this.system ? await this.games.read(this.system) : null;
-      // 旧档没有管路：给还没接出口的泵/净化器/抽氧提取器补一根最近的管子，
-      // 否则升级后水厂和供氧会突然停摆。
-      if (this.system && this.game) {
-        const migrated = migratePipes(this.system, this.game);
-        if (migrated.wired > 0) {
-          this.game = migrated.state;
-          await this.saveGame();
-        }
-        // 旧档修复：4.7.3 之前高倍速等待会把 last*HomeHours 顶到未来，
-        // 作物从此不长。这里把它们夹回现在，下一 tick 就能重新累计。
-        const fixedTime = clampTimeAnchors(this.game, nowPlanetHours(this.game, this.now()));
-        if (fixedTime.clamped.length > 0) {
-          this.game = fixedTime.state;
-          await this.saveGame();
-        }
-        // 4.8.0 起堆场不收水、饮用水和氧气：旧档里还剩的搬进同站点仓库，没仓库的就清掉。
-        const fixedFluids = migrateYardFluids(this.game);
-        if (fixedFluids.movedKg > 0 || fixedFluids.droppedKg > 0) {
-          this.game = fixedFluids.state;
-          await this.saveGame();
-        }
-        // 4.16.5 之前野生动物只在开局和到新行星时撒一次：旧档可能根本没有 animals 字段。
-        // 打开存档时先按种子把母星与当前位置补一批，之后由 tick 兜住最低保有量。
-        const loaded = this.game;
-        if ((loaded.animals ?? []).length === 0) {
-          const seed = `animals:${loaded.names.star}`;
-          let animals = seedAnimals(this.system, { animals: [] }, loaded.homePlanetIndex, seed);
-          if (loaded.location) {
-            animals = seedAnimals(this.system, { animals }, loaded.location.planetIndex, seed);
-          }
-          if (animals.length > 0) {
-            this.game = {
-              ...loaded,
-              animals,
-              lastAnimalSpawnHomeHours: nowPlanetHours(loaded, this.now()),
-            };
+    } catch (error) {
+      // 地图（system.json）读不出来：没有可开的局，面板上直接说原因。
+      this.loadError = error instanceof Error ? error.message : String(error);
+      this.schedule();
+      return;
+    }
+    if (this.system) {
+      try {
+        this.game = await this.games.read(this.system);
+      } catch (error) {
+        // 地图还在、玩法存档读不出来：保留 system，别把它也清成「未创世」。
+        this.loadError = error instanceof Error ? error.message : String(error);
+      }
+      if (this.game) {
+        try {
+          // 旧档没有管路：给还没接出口的泵/净化器/抽氧提取器补一根最近的管子，
+          // 否则升级后水厂和供氧会突然停摆。
+          const migrated = migratePipes(this.system, this.game);
+          if (migrated.wired > 0) {
+            this.game = migrated.state;
             await this.saveGame();
           }
+          // 旧档修复：4.7.3 之前高倍速等待会把 last*HomeHours 顶到未来，
+          // 作物从此不长。这里把它们夹回现在，下一 tick 就能重新累计。
+          const fixedTime = clampTimeAnchors(this.game, nowPlanetHours(this.game, this.now()));
+          if (fixedTime.clamped.length > 0) {
+            this.game = fixedTime.state;
+            await this.saveGame();
+          }
+          // 4.8.0 起堆场不收水、饮用水和氧气：旧档里还剩的搬进同站点仓库，没仓库的就清掉。
+          const fixedFluids = migrateYardFluids(this.game);
+          if (fixedFluids.movedKg > 0 || fixedFluids.droppedKg > 0) {
+            this.game = fixedFluids.state;
+            await this.saveGame();
+          }
+          // 4.16.5 之前野生动物只在开局和到新行星时撒一次：旧档可能根本没有 animals 字段。
+          // 打开存档时先按种子把母星与当前位置补一批，之后由 tick 兜住最低保有量。
+          const loaded = this.game;
+          if ((loaded.animals ?? []).length === 0) {
+            const seed = `animals:${loaded.names.star}`;
+            let animals = seedAnimals(this.system, { animals: [] }, loaded.homePlanetIndex, seed);
+            if (loaded.location) {
+              animals = seedAnimals(this.system, { animals }, loaded.location.planetIndex, seed);
+            }
+            if (animals.length > 0) {
+              this.game = {
+                ...loaded,
+                animals,
+                lastAnimalSpawnHomeHours: nowPlanetHours(loaded, this.now()),
+              };
+              await this.saveGame();
+            }
+          }
+        } catch (error) {
+          this.loadError = error instanceof Error ? error.message : String(error);
         }
       }
-    } catch (error) {
-      // 不要静默吞掉：面板上要能看出「是没创世，还是存档坏了」。
-      this.loadError = error instanceof Error ? error.message : String(error);
-      this.system = null;
-      this.game = null;
     }
     this.schedule();
   }
@@ -2554,11 +2569,14 @@ export class GenesisWorld implements World {
         })
       : [];
     return {
-      locked: system === null,
+      // game 读不出来时也按「不可开」处理（原因在 loadError），否则各面板会拿 null 当正常状态去渲染。
+      locked: system === null || game === null,
       loadError: this.loadError,
       recentEvents: this.recentEvents.slice(-8).map((event) => ({ id: event.id, text: event.text })),
       /** 工作笔记（面板概况页显示最近几条；完整列表用 genesis_notebook）。 */
       notebook: game ? (game.notebook ?? []).slice(-5).map((n) => ({ at: n.at, text: n.text })) : [],
+      /** 异星生命样本（在非母星行星测绘新群系时带回；协议与再创世用）。 */
+      samples: game?.samples ?? 0,
       card: system && game ? this.monitoredReport(system, game) : null,
       planets,
       bodies,
@@ -2817,7 +2835,7 @@ export class GenesisWorld implements World {
         chapter: CHAPTER_TITLES[t.chapter],
         title: t.title,
         done: t.done,
-        progress: `${Math.floor(t.progress * 100)}%`,
+        progress: t.id === 'sample' ? `${Math.min(1, game.samples ?? 0)}/1 份` : `${Math.floor(t.progress * 100)}%`,
       })),
       done: rows.filter((t) => t.done).length,
       total: rows.length,
@@ -3085,6 +3103,7 @@ export class GenesisWorld implements World {
     started: boolean;
     system: StarSystem;
   }> {
+    if (this.loadError) throw new Error(`存档读不进来，先别新开一局：${this.loadError}`);
     const result = await this.createSystem(spec);
     // 死局判定：母星几乎没有可站人的陆地时，子代理拒绝迫降（不写档、不留半成品）。
     if (result.created) {
@@ -3351,7 +3370,7 @@ export class GenesisWorld implements World {
       ship.sleepers > 0
         ? `\n着陆舱：粮 ${ship.food} kg${ship.dryFood > 0 ? `（其中干粮 ${ship.dryFood} kg）` : ''}、水 ${ship.water} L、氧 ${oxygenLiters(ship.oxygen).toLocaleString('en-US')} L——${ship.sleepers} 个人睡着，大约还够 ${ship.hoursLeft ?? 0} 母星时${limit ? `（${limit}先用完）` : ''}（警戒线 ${POD_WARN_HOME_HOURS} 母星时）。` +
           (ship.cryoShortHours > 0
-            ? `断供 ${ship.cryoShortHours} 母星时，休眠损耗 ${ship.debtLayers}/5 层；叫醒要先补 ${ship.reviveFood} kg 粮、${ship.reviveWater} L 水、${oxygenLiters(ship.reviveOxygen)} L 氧。`
+            ? `断供 ${ship.cryoShortHours} 母星时，休眠损耗 ${ship.debtLayers}/${ship.maxDebtLayers} 层；叫醒要先补 ${ship.reviveFood} kg 粮、${ship.reviveWater} L 水、${oxygenLiters(ship.reviveOxygen)} L 氧。`
             : '')
         : '';
     return `能量：${game.energyKj.toLocaleString('en-US')} / ${energyCapOf(game).toLocaleString('en-US')} kJ · 钨：${game.tungsten} 份（${game.sails.length} 台太阳能帆）。${pod}`;

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ToolCallContext } from 'cortico/core/types.ts';
@@ -41,6 +41,8 @@ import {
   pauseTime,
   resumeTime,
   reviveDemand,
+  deserializeGame,
+  serializeGame,
   energyAvailable,
   GRID_CAP_PER_LOAD,
   GRID_CAP_MIN_KJ,
@@ -80,6 +82,7 @@ import {
   notebookText,
   NOTEBOOK_LIMIT,
   NOTEBOOK_TEXT_LIMIT,
+  wakeHumans,
   type GameState,
   type StructureRecord,
 } from '../src/game.ts';
@@ -87,13 +90,22 @@ import { SAIL_COST_KJ, SAIL_KJ_PER_HOME_HOUR, SAIL_UPKEEP_KJ_PER_HOUR } from '..
 import { createSystem } from '../src/system.ts';
 import { ANIMAL_MIN_PER_PLANET, respawnAnimals } from '../src/animal.ts';
 import { oxygenLiters } from '../src/units.ts';
+import {
+  CRYO_DEBT_MAX_LAYERS,
+  CRYO_SHORT_CAP_HOME_HOURS,
+  PER_PERSON_HOUR,
+  lifeDemand,
+} from '../src/life.ts';
 import { infoText } from '../src/info.ts';
 import { inspectPlantText } from '../src/inspect.ts';
-import { protocolStatus } from '../src/protocol.ts';
+import { protocolStatus, protocolText } from '../src/protocol.ts';
 import { advancePlant, COLONY_HARVEST_FRACTION, SPECIES, SPECIES_IDS, growthFactor, harvestPlant, newPlant, NUTRIENT_GROWTH_FLOOR, N_FIXATION_SPECIES, nFixationRate, resourceLabel, waterFactorOf, type PlantRecord, type SpeciesId } from '../src/flora.ts';
 import { PIPE_BUFFER_KG, SEALER_CAPACITY_KG, KILN_CAPACITY_KG } from '../src/life.ts';
 import { BATTERY_LEVELS, batteryCapacityKj, cloudRentRate, hoursUntilShopOpen } from '../src/trade.ts';
 import type { GenesisPanelState } from '../src/panel-types.ts';
+import { GameStore } from '../src/game-store.ts';
+import { parseJsonTolerant } from '../src/save-io.ts';
+import { GenesisStore } from '../src/store.ts';
 import { FakeHost } from './helpers/fake-host.ts';
 
 let scratchDir: string;
@@ -731,19 +743,33 @@ describe('Genesis World', () => {
     expect(wet).toBeGreaterThan(0.8);
   });
 
-  it('休眠损耗：宽限 72 母星时，之后每 24 小时一层，最多 5 层（4.3.0）', () => {
+  it('休眠损耗：宽限 72 母星时，之后每 24 小时一层，最多 3 层（4.3.0 / 4.16.9）', () => {
     const at = (hours: number): GameState => ({ cryoShortHours: hours }) as unknown as GameState;
+    expect(CRYO_DEBT_MAX_LAYERS).toBe(3);
     expect(cryoDebtLayers(at(0))).toBe(0);
     expect(cryoDebtLayers(at(72))).toBe(0);
     // 刚过宽限线只过了 1 小时，还没满一层。
     expect(cryoDebtLayers(at(73))).toBe(0);
     expect(cryoDebtLayers(at(96))).toBe(1);
     expect(cryoDebtLayers(at(120))).toBe(2);
-    // 攒到 5 层就封顶，不会无限涨。
-    expect(cryoDebtLayers(at(200))).toBe(5);
-    expect(cryoDebtLayers(at(400))).toBe(5);
+    // 攒到 3 层就封顶，不会无限涨。
+    expect(cryoDebtLayers(at(200))).toBe(3);
+    expect(cryoDebtLayers(at(400))).toBe(3);
 
-    // 没有断供：只收 24 小时的垫底补给（20 人 × 每人每时 0.005 kg 粮 / 0.02 L 水 / 0.007 kg 氧）。
+    // 每人每母星时吃 0.025 kg 粮、0.1 L 水、0.035 kg 氧（醒着），休眠按 20% 算。
+    expect(PER_PERSON_HOUR.food).toBeCloseTo(0.025, 6);
+    expect(PER_PERSON_HOUR.water).toBeCloseTo(0.1, 6);
+    expect(PER_PERSON_HOUR.oxygen).toBeCloseTo(0.035, 6);
+    const awakeDay = lifeDemand(1, 0, 24);
+    expect(awakeDay.food).toBeCloseTo(0.6, 6);
+    expect(awakeDay.water).toBeCloseTo(2.4, 6);
+    expect(awakeDay.oxygen).toBeCloseTo(0.84, 6);
+    const asleepDay = lifeDemand(0, 1, 24);
+    expect(asleepDay.food).toBeCloseTo(0.12, 6);
+    expect(asleepDay.water).toBeCloseTo(0.48, 6);
+    expect(asleepDay.oxygen).toBeCloseTo(0.168, 6);
+
+    // 没有断供：只收 24 小时的垫底补给（20 人休眠 24 小时 ≈ 粮 2.4 / 水 9.6 / 氧 3.36）。
     const clean = reviveDemand(at(0), 20);
     expect(clean.layers).toBe(0);
     expect(clean.food).toBeCloseTo(2.4, 2);
@@ -758,11 +784,22 @@ describe('Genesis World', () => {
     expect(debt.oxygen).toBeCloseTo(3.36 + 20 * 2 * 0.1, 2);
   });
 
+  it('旧档的休眠损耗读档就夹到 3 层（4.16.9）', () => {
+    const system = createSystem({ seed: 123457, starMass: 1, planetCount: 4, maxMoons: 2 });
+    const base = startGame(system, { starName: '长庚', homeName: '栖原' }, 1_700_000_000_000);
+    const raw = serializeGame({ ...base, cryoShortHours: 400 }) as unknown as { game: Record<string, unknown> };
+    raw.game.cryoShortHours = 400;
+    const loaded = deserializeGame(system, raw);
+    expect(CRYO_SHORT_CAP_HOME_HOURS).toBe(72 + 3 * 24);
+    expect(loaded.cryoShortHours).toBe(CRYO_SHORT_CAP_HOME_HOURS);
+    expect(cryoDebtLayers(loaded)).toBe(3);
+  });
+
   it('断供要持续超过 1 母星时才预警：一小时的取整短缺不算（4.16.2）', () => {
     const system = createSystem({ seed: 909091, starMass: 1, planetCount: 4, maxMoons: 2 });
     const T0 = 1_700_000_000_000;
     const base = startGame(system, { starName: '长庚', homeName: '栖原' }, T0);
-    // 舱里刚好差一点点水（20 人 1 小时要 0.4 L）：这是取整抖动，不是真断供。
+    // 舱里刚好差一点点水（20 人休眠 1 小时要 0.4 L）：这是取整抖动，不是真断供。
     const transient: GameState = {
       ...base,
       energyKj: 50_000,
@@ -1025,12 +1062,12 @@ describe('Genesis World', () => {
     const t0 = 1_700_000_000_000;
     const base = startGame(system, { starName: '长庚', homeName: '栖原' }, t0);
     expect(POD_WARN_HOME_HOURS).toBe(48);
-    // 1 kg 氧 ≈ 700 L；每人每母星时 0.007 kg → 4.9 L。
+    // 1 kg 氧 ≈ 700 L；休眠的人每母星时 0.007 kg → 4.9 L。
     expect(oxygenLiters(1)).toBe(700);
     expect(oxygenLiters(24)).toBe(16_800);
     expect(oxygenLiters(0.007)).toBe(5);
 
-    // 20 人睡着：粮 0.1 kg/h、水 0.4 L/h、氧 0.14 kg/h。给 5.5 kg 粮 ≈ 55 小时（floor 后可能是 54）。
+    // 20 人睡着：粮 0.1 kg/h、水 0.4 L/h、氧 0.14 kg/h。给 5.5 kg 粮 ≈ 55 小时。
     const seeded: GameState = {
       ...base,
       stores: { ...base.stores, pod: { biomass: 5.5, water_drink: 100, oxygen: 100 } },
@@ -1045,7 +1082,7 @@ describe('Genesis World', () => {
     expect(hoursAfter).toBeGreaterThanOrEqual(44);
     expect(shipSupplyStatus(res.state).limiting).toBe('food');
 
-    // 氧气满 24 kg 只够 171 小时；真正卡住的是水（28 L → 70 小时）。
+    // 氧气满 24 kg 够 171 小时；但把水削到 28 L 后，真正卡住的是水（70 小时）。
     const waterShort: GameState = {
       ...base,
       stores: { ...base.stores, pod: { biomass: 40, water_drink: 28, oxygen: 24 } },
@@ -1061,6 +1098,9 @@ describe('Genesis World', () => {
     };
     expect(shipSupplyStatus(oxygenOnly).hoursLeft).toBe(171);
     expect(shipSupplyStatus(oxygenOnly).limiting).toBe('oxygen');
+    // 开局舱里的存量本身：氧 24 kg 够 171 小时。
+    expect(shipSupplyStatus(base).hoursLeft).toBe(171);
+    expect(shipSupplyStatus(base).limiting).toBe('oxygen');
     const warned = res.events.find((e) => e.type === 'genesis.lowstock' && /警戒线/.test(e.text));
     expect(warned).toBeTruthy();
     expect(warned?.text).toMatch(/48 母星时/);
@@ -1760,5 +1800,246 @@ describe('Genesis World', () => {
     const a = respawnAnimals(system, empty, 100);
     const b = respawnAnimals(system, empty, 100);
     expect(a.animals.map((animal) => animal.id)).toEqual(b.animals.map((animal) => animal.id));
+  });
+
+  it('居所：同站点有通电温室就用温室温度，没有时自己拉（4.16.6）', () => {
+    const system = createSystem({ seed: 515151, starMass: 1, planetCount: 4, maxMoons: 2 });
+    const T0 = 1_700_000_000_000;
+    const base = startGame(system, { starName: '长庚', homeName: '栖原' }, T0);
+    const { i, j } = cellIndexFor(0, 0);
+    const site = {
+      key: 'p3@0.0,0.0',
+      planetIndex: 3,
+      latDeg: 0,
+      lonDeg: 0,
+      cellI: i,
+      cellJ: j,
+      kind: 'land',
+      foundedHomeHours: 0,
+      nutrients: { n: 0.5, p: 0.5, k: 0.5, trace: 0.5 },
+    } as unknown as Site;
+    // p3（系统里的第三颗）赤道 24.2℃：温室压得住，居所才有得跟。
+    const habitat = { id: 'h-1', kind: 'habitat', siteKey: site.key, planetIndex: 3, builtHomeHours: 0 } as StructureRecord;
+    const greenhouse = {
+      id: 'gh-1',
+      kind: 'greenhouse',
+      siteKey: site.key,
+      planetIndex: 3,
+      builtHomeHours: 0,
+      targetTempC: 25,
+      cores: [],
+    } as StructureRecord;
+    const planet = system.planets[2]!;
+    const ambient = climateAt(
+      planet.surface as never,
+      0,
+      0,
+      nowPlanetHours(base, T0),
+      base.calendar.planetDaysPerYear * 24,
+      planet.obliquityDeg,
+    ).tempC;
+    // 没电的温室不起作用：居所也没电＝室外。
+    const dark: GameState = { ...base, sites: [site], structures: [habitat, greenhouse], energyKj: 0, grids: {} };
+    expect(habitatInteriorC(system, dark, habitat, T0)).toBeCloseTo(ambient, 1);
+    // 通电的居所自己往 18℃ 拉（没有温室）。
+    const solo: GameState = { ...base, sites: [site], structures: [habitat], energyKj: 1_000, grids: {} };
+    const pulled = ambient + Math.max(-12, Math.min(12, 18 - ambient));
+    expect(habitatInteriorC(system, solo, habitat, T0)).toBeCloseTo(pulled, 1);
+    // 通电温室压到 25℃ 时，居所跟着温室走。
+    const bright: GameState = { ...base, sites: [site], structures: [habitat, greenhouse], energyKj: 1_000, grids: {} };
+    expect(habitatInteriorC(system, bright, habitat, T0)).toBe(25);
+  });
+
+  it('协议里异星样本那条写「已带回 N/1 份」（4.16.6）', () => {
+    const system = createSystem({ seed: 515151, starMass: 1, planetCount: 4, maxMoons: 2 });
+    const T0 = 1_700_000_000_000;
+    const base = startGame(system, { starName: '长庚', homeName: '栖原' }, T0);
+    const before = protocolText({ ...base, samples: 0 });
+    expect(before).toContain('已带回 0/1 份');
+    expect(before).toContain('非母星');
+    const after = protocolText({ ...base, samples: 1 });
+    expect(after).toContain('[x] 带回一份异星生命样本');
+    expect(protocolStatus({ ...base, samples: 1 }).find((t) => t.id === 'sample')?.done).toBe(true);
+  });
+
+  it('叫醒是从休眠舱出来、按居所空位分配，没醒着的人不会生孩子（4.16.7）', () => {
+    const system = createSystem({ seed: 515151, starMass: 1, planetCount: 4, maxMoons: 2 });
+    const T0 = 1_700_000_000_000;
+    const base = startGame(system, { starName: '长庚', homeName: '栖原' }, T0);
+    const siteAt = (lon: number, key: string): Site =>
+      ({
+        key,
+        planetIndex: 3,
+        latDeg: 0,
+        lonDeg: lon,
+        cellI: cellIndexFor(0, lon).i,
+        cellJ: cellIndexFor(0, lon).j,
+        kind: 'land',
+        foundedHomeHours: 0,
+        nutrients: { n: 0.5, p: 0.5, k: 0.5, trace: 0.5 },
+      }) as unknown as Site;
+    const sa = siteAt(0, 'p3@0.0,0.0');
+    const sb = siteAt(1, 'p3@0.0,1.0');
+    const sc = siteAt(2, 'p3@0.0,2.0');
+    const hab = (id: string, siteKey: string, awake = 0): StructureRecord =>
+      ({ id, kind: 'habitat', siteKey, planetIndex: 3, awake, builtHomeHours: 0 }) as StructureRecord;
+    const gh = (id: string, siteKey: string): StructureRecord =>
+      ({
+        id,
+        kind: 'greenhouse',
+        siteKey,
+        planetIndex: 3,
+        builtHomeHours: 0,
+        targetTempC: 25,
+        cores: [],
+      }) as StructureRecord;
+    const plant = (id: string) => ({ id }) as never;
+    const plants = {
+      [sa.key]: Array.from({ length: 25 }, (_, k) => plant(`a${k}`)),
+      [sb.key]: Array.from({ length: 25 }, (_, k) => plant(`b${k}`)),
+      [sc.key]: Array.from({ length: 25 }, (_, k) => plant(`c${k}`)),
+    };
+    // 没人醒着：空居所跑够 96 母星时也不会「生」出人口，休眠舱还是 20 人。
+    const asleep: GameState = {
+      ...base,
+      sites: [sa],
+      structures: [hab('h-1', sa.key)],
+      plants: {},
+      lastLifeHomeHours: 0,
+    };
+    const afterAsleep = advanceLife(system, asleep, T0 + 96 * base.msPerPlanetHour).state;
+    expect(afterAsleep.sleepers).toBe(20);
+    expect(
+      afterAsleep.structures
+        .filter((s) => s.kind === 'habitat')
+        .reduce((n, s) => n + (s.awake ?? 0), 0),
+    ).toBe(0);
+
+    const ready: GameState = {
+      ...base,
+      sites: [sa, sb, sc],
+      structures: [hab('h-1', sa.key), hab('h-2', sb.key), gh('gh-1', sa.key), gh('gh-2', sb.key)],
+      plants,
+      energyKj: 1_000_000,
+      upgrades: { ...base.upgrades, battery: 1, telescope: 3 },
+      samples: 1,
+      // 带着 3 层休眠损耗来叫醒：醒来以后这笔账要连同计时一起清掉（4.17.0）。
+      cryoShortHours: 144,
+      cryoShortSince: 100,
+      stores: {
+        [SHIP_POD_ID]: { biomass: 40, water_drink: 160, oxygen: 24 },
+        'warehouse-1': { biomass: 200, oxygen: 60, water_drink: 100 },
+      },
+    };
+    const awakeOf = (s: GameState) =>
+      s.structures.filter((x) => x.kind === 'habitat').map((x) => x.awake ?? 0);
+    const woke = wakeHumans(system, ready, undefined, T0);
+    expect(woke.state.sleepers).toBe(0);
+    expect(awakeOf(woke.state)).toEqual([10, 10]);
+    expect(woke.text).toContain('分头住进了');
+    // 醒来即清账：不再显示 3/3 层，下次叫醒不会重复扣损耗。
+    expect(woke.state.cryoShortHours).toBe(0);
+    expect(woke.state.cryoShortSince).toBeUndefined();
+    expect(cryoDebtLayers(woke.state)).toBe(0);
+    expect(() => wakeHumans(system, woke.state, undefined, T0)).toThrow(/没人了/);
+
+    // 指定居所只进那一座；居所满了会拒绝。
+    const onlyOne = wakeHumans(system, ready, 'h-2', T0);
+    expect(awakeOf(onlyOne.state)).toEqual([0, 20]);
+    const full: GameState = {
+      ...ready,
+      structures: ready.structures.map((s) => (s.id === 'h-2' ? { ...s, awake: 20 } : s)),
+    };
+    expect(() => wakeHumans(system, full, 'h-2', T0)).toThrow(/住满了/);
+  });
+
+  it('game.json 末尾多一个 } 也能读回来并自动修好（4.16.8）', async () => {
+    const world = makeWorld();
+    await world.start(new FakeHost());
+    await callTool(world, 'genesis_create', SPEC);
+    await world.stop();
+    const dataDir = join(scratchDir, 'deployment', 'data');
+    const gameFile = join(dataDir, 'genesis', 'game.json');
+    const good = readFileSync(gameFile, 'utf8');
+    const broken = `${good}}\n`;
+    writeFileSync(gameFile, broken, 'utf8');
+    expect(() => JSON.parse(broken)).toThrow();
+
+    const save = await new GenesisStore({ dataDir }).read();
+    const state = await new GameStore({ dataDir }).read(save!.system);
+    expect(state?.sleepers).toBe(20);
+    // 原件备份，切干净的一份写回。
+    expect(existsSync(`${gameFile}.before-repair`)).toBe(true);
+    expect(readFileSync(`${gameFile}.before-repair`, 'utf8')).toBe(broken);
+    expect(JSON.parse(readFileSync(gameFile, 'utf8')).schema).toBe(6);
+  });
+
+  it('存档容错解析与原子写（4.16.8）', async () => {
+    expect(parseJsonTolerant('{"a":1}').stripped).toBe(false);
+    expect(parseJsonTolerant('{"a":1}\n}\n')).toEqual({ value: { a: 1 }, stripped: true });
+    expect(() => parseJsonTolerant('{"a":')).toThrow();
+
+    const world = makeWorld();
+    await world.start(new FakeHost());
+    await callTool(world, 'genesis_create', SPEC);
+    await world.stop();
+    const leftovers = readdirSync(join(scratchDir, 'deployment', 'data', 'genesis')).filter((name) => name.includes('.tmp-'));
+    expect(leftovers).toEqual([]);
+  });
+
+  it('小段等待里干粮不因取整被误判不够——刚叫醒的人不会睡回去（4.17.0）', () => {
+    const system = createSystem({ seed: 515151, starMass: 1, planetCount: 4, maxMoons: 2 });
+    const T0 = 1_700_000_000_000;
+    const base = startGame(system, { starName: '长庚', homeName: '栖原' }, T0);
+    const site = {
+      key: 'p3@0.0,0.0',
+      planetIndex: 3,
+      latDeg: 0,
+      lonDeg: 0,
+      cellI: cellIndexFor(0, 0).i,
+      cellJ: cellIndexFor(0, 0).j,
+      kind: 'land',
+      foundedHomeHours: 0,
+      nutrients: { n: 0.5, p: 0.5, k: 0.5, trace: 0.5 },
+    } as unknown as Site;
+    const habitat = {
+      id: 'h-1',
+      kind: 'habitat',
+      siteKey: site.key,
+      planetIndex: 3,
+      awake: 20,
+      builtHomeHours: 0,
+    } as StructureRecord;
+    const tiny = 0.0005; // 现实里约 3 秒；干粮需求只有 0.00015 kg
+    const withCrew: GameState = {
+      ...base,
+      awakened: true,
+      sleepers: 0,
+      sites: [site],
+      structures: [habitat],
+      plants: {},
+      lastLifeHomeHours: 100,
+      stores: { 'h-1': { dry_food: 16, water_drink: 10, oxygen: 10 } },
+      siteStores: {},
+    };
+    const nowMs = T0 + (100 + tiny) * base.msPerPlanetHour;
+    const crew = advanceLife(system, withCrew, nowMs);
+    expect(crew.state.structures.find((s) => s.id === 'h-1')?.awake).toBe(20);
+    expect(crew.events.some((e) => e.type === 'genesis.lifeline')).toBe(false);
+    // 干粮被扣不到 1 克，取整后还是 16——但不能因为请求取整成 0 就判成「没吃到」。
+    expect(crew.state.stores['h-1']?.dry_food).toBe(16);
+
+    // 睡着的人只吃干粮时：小段等待也不该被记成一次「断供」。
+    const asleep: GameState = {
+      ...withCrew,
+      awakened: false,
+      sleepers: 20,
+      structures: [{ ...habitat, awake: 0 }],
+      stores: { [SHIP_POD_ID]: { dry_food: 10, water_drink: 10, oxygen: 10 } },
+    };
+    const napped = advanceLife(system, asleep, nowMs);
+    expect(napped.state.cryoShortSince).toBeUndefined();
+    expect(napped.state.cryoShortHours ?? 0).toBe(0);
+    expect(napped.events.some((e) => e.type === 'genesis.lowstock')).toBe(false);
   });
 });

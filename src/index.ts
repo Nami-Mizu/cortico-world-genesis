@@ -208,6 +208,13 @@ export { guideText, guideTopics, GUIDE_TOPICS, type GuideTopic } from './guide.t
 export { infoText, searchInfo, scoreInfo, formatInfoEntry, INFO_ENTRIES, INFO_KIND_LABELS, type InfoEntry, type InfoKind } from './info.ts';
 export {
   DORMANT_FRACTION,
+  CRYO_GRACE_HOME_HOURS,
+  CRYO_DEBT_HOME_HOURS,
+  CRYO_DEBT_MAX_LAYERS,
+  CRYO_SHORT_CAP_HOME_HOURS,
+  CRYO_REVIVE_PER_LAYER,
+  PER_PERSON_HOUR,
+  PER_PERSON_DORMANT,
   HABITAT_CAP,
   PEOPLE_PER_HABITAT,
   CYLINDER_COST_CREDITS,

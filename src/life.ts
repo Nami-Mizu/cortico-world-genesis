@@ -37,7 +37,11 @@ export const CRYO_GRACE_HOME_HOURS = 72;
 export const CRYO_DEBT_HOME_HOURS = 24;
 
 /** 休眠损耗最多几层（再多也不加了，否则后期叫不醒）。 */
-export const CRYO_DEBT_MAX_LAYERS = 5;
+export const CRYO_DEBT_MAX_LAYERS = 3;
+
+/** 存进档里的断供时数最多记到这么多（宽限期 + 满层），旧档超过就夹回。 */
+export const CRYO_SHORT_CAP_HOME_HOURS =
+  CRYO_GRACE_HOME_HOURS + CRYO_DEBT_MAX_LAYERS * CRYO_DEBT_HOME_HOURS;
 
 /** 叫醒时每人每层休眠损耗要补的粮、水、氧。 */
 export const CRYO_REVIVE_PER_LAYER = {
@@ -52,7 +56,7 @@ export const CRYO_REVIVE_PER_LAYER = {
 /** 叫醒前，舱里至少要先留出这么多小时的休眠补给（叫醒本身也要垫一顿）。 */
 export const CRYO_REVIVE_BUFFER_HOURS = 24;
 
-/** 每人每母星时的消耗（清醒）。 */
+/** 每人每母星时的消耗（清醒）：粮 0.025 kg、水 0.1 L、氧 0.035 kg（每天约 0.6 / 2.4 / 0.84）。 */
 export const PER_PERSON_HOUR = {
   /** 干生物质（当口粮）。 */
   food: 0.025,
@@ -62,7 +66,7 @@ export const PER_PERSON_HOUR = {
   oxygen: 0.035,
   /** 维持舱段本身（照明、循环、保温）。 */
   kj: 40,
-};
+} as const;
 
 /** 每人每母星时的消耗（休眠）。 */
 export const PER_PERSON_DORMANT = {
